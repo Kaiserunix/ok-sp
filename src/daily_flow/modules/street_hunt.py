@@ -173,11 +173,26 @@ class HuntRun(BountyRun):
                  lambda frame: self.place(frame) == here, lambda frame: self.place(frame) not in (None, here),
                  '没有打开高危人员地图')
 
-    def open_map(self):
-        """打开高危人员地图，返回地图右侧说明里的巡逻点。"""
-        while (here := self.where()) != street_ui.MAP:
+    def _enter_map(self):
+        for _ in range(6):
+            if (here := self.where()) == street_ui.MAP:
+                return
             self.onward(here)
-        return self.wait(lambda frame: street_ui.spot(frame, self.task), 5, '高危人员地图上没有选中的巡逻点')
+        raise RuntimeError('没有打开高危人员地图')
+
+    def open_map(self):
+        """打开高危人员地图，返回地图右侧说明里的巡逻点。没有选中巡逻点时退回重进一次。"""
+        bare_map = lambda frame: street_ui.ready(frame, self.task, None) and not street_ui.spot(frame, self.task)
+        for attempt in range(2):
+            self._enter_map()
+            if spot := self.wait(lambda frame: street_ui.spot(frame, self.task), 5):
+                return spot
+            if attempt == 0:
+                self.wait(bare_map, 1, '高危人员地图上没有选中的巡逻点')
+                self.act(lambda: self.native.send_reward_esc(self.guard), bare_map,
+                         lambda frame: self.place(frame) not in (None, street_ui.MAP),
+                         '高危人员地图上没有选中的巡逻点')
+        raise RuntimeError('高危人员地图上没有选中的巡逻点')
 
     def drag(self, right, down):
         """把地图上往右、往下这么多像素的地方拖到正中。"""
@@ -983,8 +998,15 @@ class HuntRun(BountyRun):
         task.info_set(CLAIMED, f'{len(self.claimed)} 次，花了 {sum(self.claimed)} 点空闲行程')
 
     def open_city(self):
-        while (here := self.where()) != street_ui.CITY:
-            self.onward(here)
+        for _ in range(6):
+            if (here := self.where()) == street_ui.CITY:
+                return
+            if here in (street_ui.AFFAIRS, street_ui.MAP):
+                self.act(lambda: self.native.send_reward_esc(self.guard), lambda frame: self.place(frame) == here,
+                         lambda frame: self.place(frame) not in (None, here), '没有打开高危人员地图')
+            else:
+                self.onward(here)
+        raise RuntimeError('没有打开高危人员地图')
 
     # ---- 一轮 ----
     def run(self):

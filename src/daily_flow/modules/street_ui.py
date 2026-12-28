@@ -134,15 +134,29 @@ def loot(frame, task):
     return bool(words) and '拾取' in min(words, key=lambda word: word[1][1])[0]
 
 
+_PRICE_TRANS = str.maketrans('０１２３４５６７８９XｘＸ×', '0123456789xxxx')
+_CLAIM_RE = re.compile(r'^(?:x(\d+))?领取(?:奖励)?(?:x(\d+))?$', re.ASCII)
+_PRICE_RE = re.compile(r'x(\d+)', re.ASCII)
+
+
 def offer(frame, task):
     """领奖窗口：(要花多少空闲行程, 「领取」的位置)。只认花 10 或 20 点、只有一个「领取」的窗口，其他一律为 None。"""
     words = read(frame, task, OFFER_AREA)
     everything = ''.join(text for text, _ in words)
-    claims = [point for text, point in words if re.fullmatch('领取(奖励)?', text) and point[1] > 640]
-    prices = [int(m[1]) for text, _ in words if (m := re.fullmatch(r'[xX×](\d+)', text))]
-    if '空闲行程' not in everything or '放弃' not in everything or len(claims) != 1 or prices not in ([10], [20]):
+    claims = []
+    for text, point in words:
+        if point[1] > 640 and (m := _CLAIM_RE.fullmatch(text.translate(_PRICE_TRANS))):
+            claims.append((point, [part for part in m.groups() if part is not None]))
+    if '空闲行程' not in everything or '放弃' not in everything or len(claims) != 1:
         return None
-    return prices[0], claims[0]
+    (cx, cy), prices = claims[0]
+    if cx <= 960 or cy <= 680:
+        return None
+    for text, (px, py) in words:
+        if px > 960 and py > 680 and abs(py - cy) <= 45 and -200 <= px - cx <= 100:
+            if m := _PRICE_RE.fullmatch(text.translate(_PRICE_TRANS)):
+                prices.append(m[1])
+    return (int(prices[0]), (cx, cy)) if prices in (['10'], ['20']) else None
 
 
 def give_up(frame, task):
