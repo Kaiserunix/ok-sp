@@ -813,7 +813,7 @@ class TrainingRunTest(unittest.TestCase):
         self.play(self.first, 'switch_rate')
         self.assertNotIn('training_confirm', self.moves)
 
-    def settlement(self, *badges, marks=('done', 'got', 'exit')):
+    def settlement(self, *badges, marks=('done', 'got', 'exit'), frame=None, task=None):
         def hit(name, x, y, r, b, threshold):
             if name == 'training_double':
                 self.assertEqual(threshold, .84)
@@ -821,7 +821,7 @@ class TrainingRunTest(unittest.TestCase):
             if name.removeprefix('training_') in marks:
                 return (708, 988) if name == 'training_exit' else (960, 242)
 
-        return tr.recognize(None, self.task, hit)
+        return tr.recognize(frame, self.task if task is None else task, hit)
 
     def test_settlement_badge_only_at_first_goods_in_either_layout(self):
         single = tr.Scene('result', (708, 988))
@@ -860,7 +860,10 @@ class TrainingRunTest(unittest.TestCase):
         self.assertNotIn('training_result', self.moves)
 
     def test_settlement_720_needs_three_local_words_and_uses_exit_position(self):
+        import numpy as np
         from src import resolution
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        task = SimpleNamespace(ocr=lambda **kw: [])
         labels = {(960, 242): '历练成功', (959, 285): '获得', (706, 988): '退出历练'}
 
         def read(task, frame, box):
@@ -869,16 +872,17 @@ class TrainingRunTest(unittest.TestCase):
                     for (u, v), text in labels.items() if x <= u < r and y <= v < b]
 
         with patch.object(resolution, '_LAST_SOURCE', [(1280, 720)]), patch.object(tr, '_read', read):
-            self.assertEqual(self.settlement((628, 535), marks=()),
+            self.assertEqual(self.settlement((628, 535), marks=(), frame=frame, task=task),
                              tr.Scene('result', (706, 988), double_badge=True))
-            self.assertEqual(self.settlement(marks=('done', 'exit')), tr.Scene('result', (708, 988)))
+            self.assertEqual(self.settlement(marks=('done', 'exit'), frame=frame, task=task),
+                             tr.Scene('result', (708, 988)))
             for point in list(labels):
                 with self.subTest(missing=labels[point]):
                     word = labels.pop(point)
-                    self.assertEqual(self.settlement(marks=()), tr.Scene())
+                    self.assertEqual(self.settlement(marks=(), frame=frame, task=task), tr.Scene())
                     labels[point] = word
             labels[710, 988] = '退出历练'
-            self.assertEqual(self.settlement(marks=()), tr.Scene())
+            self.assertEqual(self.settlement(marks=(), frame=frame, task=task), tr.Scene())
 
     def test_settlement_flicker_requires_two_new_result_frames_before_exit(self):
         receipt = tr.TrainingReceipt()
@@ -1259,3 +1263,353 @@ class TrainingRunTest(unittest.TestCase):
         self.assertEqual(self.moves.count('training_confirm'), 1)
         self.assertIn('第 2 场未入场', result)
         self.assertIn('上场扣减不符', result)
+
+    def test_payout_line_matches_exact_fees_and_rejects_mutations(self):
+        from src.daily import Word
+
+        valid_x1 = (
+            [SimpleNamespace(text='x30获取奖励')],
+            [SimpleNamespace(text='×30获取奖励')],
+            [SimpleNamespace(text='✕30获取奖励')],
+            [SimpleNamespace(text='✖30获取奖励')],
+            [SimpleNamespace(text='X30获取奖励')],
+            [SimpleNamespace(text='ｘ３０获取奖励')],
+            [SimpleNamespace(text='·x30获取奖励')],
+            [SimpleNamespace(text='消耗x30获取奖励')],
+            [SimpleNamespace(text='×'), SimpleNamespace(text='30'), SimpleNamespace(text='获取'), SimpleNamespace(text='奖励')],
+            [Word('获取奖励', .50, .44), Word('×30', .41, .44)],
+        )
+        valid_x2 = (
+            [SimpleNamespace(text='x60获取2倍奖励')],
+            [SimpleNamespace(text='×60获取2倍奖励')],
+            [SimpleNamespace(text='✕60获取2倍奖励')],
+            [SimpleNamespace(text='✖60获取2倍奖励')],
+            [SimpleNamespace(text='ｘ６０获取２倍奖励')],
+            [SimpleNamespace(text='·x60获取2倍奖励')],
+            [SimpleNamespace(text='消耗x60获取2倍奖励')],
+            [SimpleNamespace(text='×'), SimpleNamespace(text='60'), SimpleNamespace(text='获取'), SimpleNamespace(text='2倍奖励')],
+            [Word('获取2倍奖励', .52, .56), Word('×60', .41, .56)],
+        )
+        for words in valid_x1:
+            with self.subTest(valid_x1=words):
+                self.assertTrue(tr._payout_line(words, 30))
+                self.assertFalse(tr._payout_line(words, 60))
+        for words in valid_x2:
+            with self.subTest(valid_x2=words):
+                self.assertTrue(tr._payout_line(words, 60))
+                self.assertFalse(tr._payout_line(words, 30))
+        self.assertFalse(tr._payout_line(valid_x1[0], 90))
+
+        bad_x1 = ('x300获取奖励', '2x30获取奖励', '1x30获取奖励', 'x60获取奖励', 'x30获取2倍奖励',
+                  'x30获取双倍奖励', 'x30消耗60获取奖励', 'x30获取奖励60', 'x45获取奖励',
+                  '宝石x30获取奖励', 'x30不获取奖励', '30获取奖励', '',
+                  'x30Ⅱ获取奖励', 'x30double获取奖励', 'x30获取奖励Ⅱ', 'x30x获取奖励',
+                  'x30+获取奖励', 'x30*获取奖励', 'xx30获取奖励', 'ax30获取奖励', 'x30(x)获取奖励')
+        for bad in bad_x1:
+            with self.subTest(bad_x1=bad):
+                self.assertFalse(tr._payout_line([SimpleNamespace(text=bad)], 30))
+
+        bad_x2 = ('x600获取2倍奖励', '2x60获取2倍奖励', 'x120获取2倍奖励', 'x30获取2倍奖励',
+                  'x60获取3倍奖励', 'x60获取20倍奖励', 'x60获取奖励', 'x60消耗30获取2倍奖励',
+                  '宝石x60获取2倍奖励', 'x60不获取2倍奖励', '60获取2倍奖励', 'x30获取奖励', '',
+                  'x60Ⅱ获取2倍奖励', 'x60double获取2倍奖励', 'x60+获取2倍奖励', 'x60*获取2倍奖励',
+                  'xx60获取2倍奖励', 'x60获取2倍奖励extra')
+        for bad in bad_x2:
+            with self.subTest(bad_x2=bad):
+                self.assertFalse(tr._payout_line([SimpleNamespace(text=bad)], 60))
+
+    def test_payout_recognize_allows_1x_only_without_x2_and_guards_double(self):
+        import numpy as np
+        from src.daily import Word
+
+        def make_frame(selected, channels=3):
+            frame = np.zeros((1080, 1920, channels), dtype=np.uint8)
+            frame[746:780, 1028:1070, :3] = 220
+            y = 477 if selected == 1 else 611
+            frame[y-5:y+6, 1309:1320, :3] = 200
+            return frame
+
+        def make_hit(selected, marks, *, has_empty1=True, has_empty2=True):
+            def hit(name, x, y, r, b, threshold):
+                key = name.removeprefix('training_')
+                if key in marks:
+                    return (x+r)//2, (y+b)//2
+                if key == 'selected' and ((selected == 1 and y < 500) or (selected == 2 and y > 500)):
+                    return (x+r)//2, (y+b)//2
+                if key == 'clear':
+                    if selected == 1 and y > 500 and has_empty2:
+                        return (x+r)//2, (y+b)//2
+                    if selected == 2 and y < 500 and has_empty1:
+                        return (x+r)//2, (y+b)//2
+            return hit
+
+        both = {'payout', 'confirm', 'confirm_text', 'x1', 'x2'}
+        x1_split = [Word('获取奖励', .50, .44), Word('×30', .41, .44)]
+        x2_split = [Word('获取2倍奖励', .52, .56), Word('×60', .41, .56)]
+        for channels in (3, 4):
+            with self.subTest(channels=channels, selected=1), \
+                 patch.object(tr, '_read', side_effect=[x1_split, x2_split]), \
+                 patch.object(tr, '_balance', return_value=(90, 240)):
+                view = tr.recognize(make_frame(1, channels), self.task, make_hit(1, both), in_run=True)
+                self.assertEqual(view.page, 'single')
+                self.assertEqual(view.alternate, (1314, 611))
+            with self.subTest(channels=channels, selected=2), \
+                 patch.object(tr, '_read', side_effect=[x1_split, x2_split]), \
+                 patch.object(tr, '_balance', return_value=(90, 240)):
+                view = tr.recognize(make_frame(2, channels), self.task, make_hit(2, both), in_run=True)
+                self.assertEqual(view.page, 'double')
+                self.assertEqual(view.alternate, (1314, 477))
+
+        # 1 倍领奖仅要求 x30 行：x2 模板缺失 / 空圈缺失 / x2 OCR 失败或冲突时仍返回 single，但 alternate=None。
+        cases_1x_only = (
+            ('missing_x2_mark', both - {'x2'}, True, [x1_split]),
+            ('missing_empty2', both, False, [x1_split]),
+            ('bad_x2_ocr', both, True, [x1_split, [SimpleNamespace(text='x120获取2倍奖励')]]),
+            ('empty_x2_ocr', both, True, [x1_split, []]),
+        )
+        for label, marks, has_empty2, reads in cases_1x_only:
+            with self.subTest(case=label), \
+                 patch.object(tr, '_read', side_effect=reads), \
+                 patch.object(tr, '_balance', return_value=(45, 240)):
+                view = tr.recognize(make_frame(1), self.task, make_hit(1, marks, has_empty2=has_empty2), in_run=True)
+                self.assertEqual(view.page, 'single')
+                self.assertIsNone(view.alternate)
+                self.assertEqual(view.energy, 45)
+
+        # 双倍选中态必须核实 x1/x2 模板与两行费用；第 1 行错价时单双倍都拒识。
+        for selected, marks, reads in (
+            (2, both - {'x2'}, [x1_split, x2_split]),
+            (2, both, [x1_split, [SimpleNamespace(text='x120获取2倍奖励')]]),
+            (1, both, [[SimpleNamespace(text='x300获取奖励')], x2_split]),
+            (2, both, [[SimpleNamespace(text='x300获取奖励')], x2_split]),
+        ):
+            with self.subTest(reject=(selected, sorted(marks))), \
+                 patch.object(tr, '_read', side_effect=reads), \
+                 patch.object(tr, '_balance', return_value=(90, 240)):
+                self.assertEqual(tr.recognize(make_frame(selected), self.task, make_hit(selected, marks),
+                                              in_run=True).page, 'unknown')
+
+    def test_execute_single_succeeds_and_double_stops_when_alternate_missing(self):
+        cases = (
+            ('fixed_single', tr.SINGLE, False, 90, True),
+            ('fixed_double', tr.DOUBLE, False, 90, False),
+            ('auto_90', tr.DOUBLE, True, 90, False),
+            ('auto_45', tr.DOUBLE, True, 45, True),
+        )
+        for label, rate, auto_rate, energy, should_confirm in cases:
+            with self.subTest(case=label):
+                self.setUp()
+                self.task.config[tr.RATE] = rate
+                single_no_alt = tr.Scene('single', (1132, 762), energy, alternate=None)
+                state = [tr.Scene('enter', (1675, 987), energy, 4)]
+
+                def click(name, point, guard):
+                    guard()
+                    self.moves.append(name)
+                    state[0] = {'training_enter': tr.Scene('battle'),
+                                'training_confirm': tr.Scene('result', (708, 988)),
+                                'training_result': tr.Scene('open_prompt')}[name]
+
+                def keys(buttons, seconds, guard):
+                    guard()
+                    self.moves.append(buttons[0])
+                    state[0] = {'reward_walk': tr.Scene('reward_prompt'),
+                                'reward_prompt': single_no_alt}[state[0].page]
+
+                driver = SimpleNamespace(click_client=click, activity_keys=keys)
+                with patch.object(tr.combat, 'run_combat', autospec=True,
+                                  side_effect=lambda *a, **kw: state.__setitem__(0, tr.Scene('reward_walk'))):
+                    if should_confirm:
+                        msg = tr.execute(self.task, driver, Mock(), self.journal, lambda _: state[0],
+                                         lambda: None, auto_rate=auto_rate)
+                        self.assertIn('单倍', msg)
+                        self.assertIn('training_confirm', self.moves)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, '未确认目标倍率的未选中圆点'):
+                            tr.execute(self.task, driver, Mock(), self.journal, lambda _: state[0],
+                                       lambda: None, auto_rate=auto_rate)
+                        self.assertNotIn('training_single', self.moves)
+                        self.assertNotIn('training_confirm', self.moves)
+                self.assertFalse(self.journal.has_pending())
+
+    def test_settlement_ocr_fallback_works_at_all_resolutions_and_split_words(self):
+        import numpy as np
+        from src import resolution
+        from src.daily import Word
+
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        ocr_task = SimpleNamespace(ocr=lambda **kw: [])
+
+        def read_map(entries):
+            def read(task, frame, box):
+                x, y, r, b = box
+                return [Word(text, u/1920, v/1080) for (u, v), text in entries if x <= u < r and y <= v < b]
+            return read
+
+        base = [((960, 242), '历练成功'), ((959, 285), '获得'), ((706, 988), '退出历练')]
+        for size in resolution.RESIZE_TO:
+            for in_run in (False, True):
+                with self.subTest(size=size, in_run=in_run), \
+                     patch.object(resolution, '_LAST_SOURCE', [size]), \
+                     patch.object(tr, '_read', read_map(base)):
+                    view = tr.recognize(frame, ocr_task, lambda *a: None, in_run=in_run)
+                    self.assertEqual(view, tr.Scene('result', (706, 988)))
+
+        # 拆框与逆序框在 1080p/4K 下也能还原 1920x1080 基准退出中心；竖向跨行拆框被拒。
+        split = [((1000, 242), '成功'), ((920, 242), '历练'), ((959, 285), '获得'),
+                 ((742, 988), '历练'), ((670, 988), '退出')]
+        with patch.object(resolution, '_LAST_SOURCE', [(3840, 2160)]), patch.object(tr, '_read', read_map(split)):
+            self.assertEqual(tr.recognize(frame, ocr_task, lambda *a: None, in_run=True),
+                             tr.Scene('result', (706, 988)))
+        multiline = [((960, 242), '历练成功'), ((959, 285), '获得'),
+                     ((700, 950), '退出'), ((700, 1010), '历练')]
+        with patch.object(resolution, '_LAST_SOURCE', [(2560, 1440)]), patch.object(tr, '_read', read_map(multiline)):
+            self.assertEqual(tr.recognize(frame, ocr_task, lambda *a: None, in_run=True), tr.Scene())
+        for polluted in ('未获得', '取消退出历练', '历练成功了吗'):
+            entries = [((960, 242), polluted if '成功' in polluted else '历练成功'),
+                       ((959, 285), polluted if '获得' in polluted else '获得'),
+                       ((706, 988), polluted if '退出' in polluted else '退出历练')]
+            with self.subTest(polluted=polluted), patch.object(tr, '_read', read_map(entries)):
+                self.assertEqual(tr.recognize(frame, ocr_task, lambda *a: None), tr.Scene())
+
+        # 非 720p 的常规战斗与战后大世界快路径不触发结算 OCR。
+        calls = []
+        with patch.object(resolution, '_LAST_SOURCE', [(3840, 2160)]), \
+             patch.object(tr, '_read', side_effect=lambda *a: calls.append(a) or []), \
+             patch.object(tr.combat, 'training_visible', return_value=True):
+            self.assertEqual(tr.recognize(frame, ocr_task, lambda name, *a: (915, 177) if name == 'combat_clock' else None),
+                             tr.Scene('battle'))
+            self.assertEqual(tr.recognize(frame, ocr_task, lambda name, *a: {'hud_h': (335, 54), 'hud_alt': (1838, 104)}.get(name),
+                                          in_run=True).page, 'reward_world')
+        self.assertEqual(calls, [])
+
+    def test_settlement_ocr_beats_translucent_hud_during_confirm_and_exit(self):
+        import numpy as np
+        from src import resolution
+        from src.daily import Word
+
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        entries = [((960, 242), '历练成功'), ((959, 285), '获得'), ((706, 988), '退出历练')]
+
+        def read_map(task, f, box):
+            x, y, r, b = box
+            return [Word(text, u/1920, v/1080) for (u, v), text in entries if x <= u < r and y <= v < b]
+
+        cases = (
+            ('hud_h_alt_all_missed', {'hud_h': (335, 54), 'hud_alt': (1838, 104)}, (706, 988)),
+            ('hud_h_alt_got_only', {'hud_h': (335, 54), 'hud_alt': (1838, 104), 'training_got': (960, 285)}, (706, 988)),
+            ('hud_h_only_all_missed', {'hud_h': (335, 54)}, (706, 988)),
+            ('hud_h_alt_exit_hit', {'hud_h': (335, 54), 'hud_alt': (1838, 104), 'training_exit': (708, 988)}, (708, 988)),
+        )
+        modes = (
+            ('720p_plain', (1280, 720), False),
+            ('4k_prefer', (3840, 2160), True),
+        )
+        for mode, size, pass_prefer in modes:
+            for label, hits, expected_exit in cases:
+                with self.subTest(mode=mode, case=label):
+                    self.setUp()
+                    clock = [0.]
+                    self.task.config[tr.RATE] = tr.SINGLE
+                    self.task.sleep = lambda dt: clock.__setitem__(0, clock[0] + dt)
+                    self.task.ocr = lambda **kw: []
+                    stage = ['enter']
+                    clicks = []
+
+                    def click(name, point, guard):
+                        guard()
+                        clicks.append((name, point))
+                        if name == 'training_enter':
+                            stage[0] = 'battle'
+                        elif name == 'training_confirm':
+                            stage[0] = 'settlement'
+                        elif name == 'training_result':
+                            stage[0] = 'exited'
+
+                    def keys(buttons, seconds, guard):
+                        guard()
+                        if stage[0] == 'reward_walk':
+                            stage[0] = 'reward_prompt'
+                        elif stage[0] == 'reward_prompt':
+                            stage[0] = 'single'
+
+                    def build_view(reward, prefer_result=False):
+                        s = stage[0]
+                        if s == 'enter':
+                            return tr.Scene('enter', (1675, 987), 90, 4)
+                        if s == 'battle':
+                            return tr.Scene('battle')
+                        if s == 'reward_walk':
+                            return tr.Scene('reward_walk')
+                        if s == 'reward_prompt':
+                            return tr.Scene('reward_prompt')
+                        if s == 'single':
+                            return tr.Scene('single', (1132, 762), 90, alternate=(1314, 611))
+                        if s == 'settlement':
+                            return tr.recognize(frame, self.task, lambda name, *a: hits.get(name),
+                                                in_run=reward, prefer_result=prefer_result)
+                        return tr.Scene('open_prompt')
+
+                    if pass_prefer:
+                        def sample(reward=False, *, prefer_result=False):
+                            return build_view(reward, prefer_result)
+                    else:
+                        def sample(reward=False):
+                            return build_view(reward)
+
+                    receipt = tr.TrainingReceipt()
+                    driver = SimpleNamespace(click_client=click, activity_keys=keys)
+                    with patch.object(resolution, '_LAST_SOURCE', [size]), \
+                         patch.object(tr, '_read', read_map), \
+                         patch.object(tr, 'monotonic', side_effect=lambda: clock[0]), \
+                         patch.object(tr.combat, 'run_combat', autospec=True,
+                                      side_effect=lambda *a, **kw: stage.__setitem__(0, 'reward_walk')):
+                        msg = tr.execute(self.task, driver, Mock(), self.journal, sample, lambda: None, receipt=receipt)
+                    self.assertIn('单倍', msg)
+                    self.assertTrue(receipt.verified and receipt.exited)
+                    self.assertFalse(self.journal.has_pending())
+                    self.assertIn(('training_result', expected_exit), clicks)
+
+    def test_difficulty_normalizes_middle_dot_variants_on_title_and_row(self):
+        import numpy as np
+        from src.daily import Word
+        from src.daily_flow.modules import training_level
+
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        hit = lambda name, *a: (1675, 987) if name in ('training_fee', 'training_enter') else None
+
+        def check_levels(frame, hit, named):
+            self.assertTrue(named(4))
+            return (4, 4)
+
+        variants = (
+            [SimpleNamespace(text='实战锻炼·四阶')],
+            [SimpleNamespace(text='实战锻炼・四阶')],
+            [SimpleNamespace(text='实战锻炼•四阶')],
+            [SimpleNamespace(text='实战锻炼∙四阶')],
+            [SimpleNamespace(text='实战锻炼.四阶')],
+            [SimpleNamespace(text='实战锻炼。四阶')],
+            [SimpleNamespace(text='实战锻炼．四阶')],
+            [SimpleNamespace(text='实战锻炼四阶')],
+            [SimpleNamespace(text='实战锻炼 · 四阶')],
+            [SimpleNamespace(text='实战锻炼'), SimpleNamespace(text='·'), SimpleNamespace(text='四阶')],
+            [Word('四阶', .82, .11), Word('实战锻炼', .76, .11)],
+        )
+        for words in variants:
+            with self.subTest(words=words), \
+                 patch.object(training_level, 'read_levels', side_effect=check_levels), \
+                 patch.object(tr, '_read', side_effect=[words, [SimpleNamespace(text='实战锻炼')], words]), \
+                 patch.object(tr, '_balance', return_value=(180, 240)):
+                self.assertEqual(tr.recognize(frame, self.task, hit),
+                                 tr.Scene('enter', (1675, 987), 180, 4, energy_cap=240))
+
+        for bad in ('实战锻炼·三阶', '动机分析·四阶', '实战锻炼·四阶已锁定', '实战锻炼'):
+            with self.subTest(bad=bad), \
+                 patch.object(training_level, 'read_levels', return_value=(4, 4)), \
+                 patch.object(tr, '_read', side_effect=[[SimpleNamespace(text='实战锻炼')], [SimpleNamespace(text=bad)]]), \
+                 patch.object(tr, '_balance', return_value=(180, 240)):
+                self.assertEqual(tr.recognize(frame, self.task, hit), tr.Scene())
+        with patch.object(training_level, 'read_levels', return_value=(4, 4)), \
+             patch.object(tr, '_read', side_effect=[[SimpleNamespace(text='动机分析')], [SimpleNamespace(text='实战锻炼·四阶')]]), \
+             patch.object(tr, '_balance', return_value=(180, 240)):
+            self.assertEqual(tr.recognize(frame, self.task, hit), tr.Scene())

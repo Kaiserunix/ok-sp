@@ -1,8 +1,10 @@
 """国服历练。独立入口按场数与总预算连续挑战，默认单场；一键日常不设场数，按预算、余额和预留逐场续战。"""
 from dataclasses import dataclass, field, replace
+from inspect import signature
 from itertools import count
 import re
 from types import SimpleNamespace
+from unicodedata import normalize
 from src.daily_flow.reconnect import monotonic, recoveries, release_on_reconnect
 from src.resolution import source_size, supported_size
 
@@ -435,12 +437,32 @@ def locked_detail(frame, hit):
     return ((r > 148) & (r-g > 78) & (r-b > 75)).sum() >= 120
 
 
+_DIFFICULTY_SEP = re.compile(r'[·・•∙.。．\s]+')
+_PAYOUT_SPECK = r'[^\dA-Za-z\u4e00-\u9fff+*/×✕✖−-]'
+_PAYOUT_PATTERNS = {
+    30: re.compile(rf'^(?:消耗|耗)?{_PAYOUT_SPECK}{{0,2}}[x×✕✖]30{_PAYOUT_SPECK}{{0,1}}获取奖励{_PAYOUT_SPECK}{{0,1}}$'),
+    60: re.compile(rf'^(?:消耗|耗)?{_PAYOUT_SPECK}{{0,2}}[x×✕✖]60{_PAYOUT_SPECK}{{0,1}}获取2倍奖励{_PAYOUT_SPECK}{{0,1}}$'),
+}
+
+
+def _ordered_text(words):
+    items = sorted(words or (), key=lambda w: getattr(w, 'x', 0))
+    return normalize('NFKC', ''.join(w.text for w in items if w.text))
+
+
+def _payout_line(words, fee):
+    pattern = _PAYOUT_PATTERNS.get(fee)
+    return bool(pattern and pattern.fullmatch(re.sub(r'\s+', '', _ordered_text(words)).lower()))
+
+
 def _difficulty(frame, task, hit, target, enter):
     from src.daily_flow.modules.training_level import read_levels, level_point
+    def norm(value):
+        return _DIFFICULTY_SEP.sub('', normalize('NFKC', value))
     def text(box):
-        return ''.join(w.text for w in _read(task, frame, box)).replace(' ', '')
+        return _DIFFICULTY_SEP.sub('', _ordered_text(_read(task, frame, box)))
     def title(level):
-        return target+'·'+'一二三四五六'[level-1]+'阶'
+        return norm(target + '·' + '一二三四五六'[level-1] + '阶')
     def named(level):
         y = level_point(level)[1]
         return text((97, y-24, 292, y+24)) == title(level)
@@ -452,7 +474,7 @@ def _difficulty(frame, task, hit, target, enter):
         return Scene()
     if (selected > highest) != (enter is None):
         return Scene()
-    if text((97,37,292,98)) != target or text((1432,88,1720,157)) != title(selected):
+    if text((97,37,292,98)) != norm(target) or text((1432,88,1720,157)) != title(selected):
         return Scene()
     energy, cap = _balance(task,frame,1623)
     if selected != highest:
@@ -532,7 +554,7 @@ def _retry_cta(frame, task):
 
 
 def recognize(frame, task, hit, in_run=False, target=EXERCISE, *, edge_hit=None, marker_evidence=None, near_hint=None, glow=None, bright_key=None, plain_key=None,
-              shape=None, landing=False):
+              shape=None, landing=False, prefer_result=False):
     if training_targets.indirect(hit):
         raise TargetUnavailable('没有副本直达按钮，未前往或追踪')
     if not in_run and (percent := loading_percent(frame, task)):
@@ -542,36 +564,64 @@ def recognize(frame, task, hit, in_run=False, target=EXERCISE, *, edge_hit=None,
         return hit('training_'+name, x, y, r, b, threshold)
 
     def result_text(text, box):
-        if source_size() != (1280, 720):
+        if frame is None or not callable(getattr(task, 'ocr', None)):
             return None
-        words = _read(task, frame, box)
-        if len(words) == 1 and words[0].text == text:
-            return round(words[0].x*1920), round(words[0].y*1080)
+        items = [(w, re.sub(r'\s+', '', normalize('NFKC', w.text or ''))) for w in _read(task, frame, box) or ()]
+        items = [(w, part) for w, part in items if part]
+        if not items:
+            return None
+        items.sort(key=lambda pair: getattr(pair[0], 'x', 0))
+        if len(items) > 1:
+            ys = [w.y * 1080 for w, _ in items if hasattr(w, 'y')]
+            if len(ys) > 1 and max(ys) - min(ys) > 20:
+                return None
+        if ''.join(part for _, part in items) != text:
+            return None
+        if not all(hasattr(w, 'x') and hasattr(w, 'y') for w, _ in items):
+            return None
+        xs = [w.x * 1920 for w, _ in items]
+        ys = [w.y * 1080 for w, _ in items]
+        point = round((min(xs) + max(xs)) / 2), round(sum(ys) / len(ys))
+        x, y, r, b = box
+        return point if x <= point[0] <= r and y <= point[1] <= b else None
 
     unknown = Scene()
     if target not in TARGETS:
         return unknown
-    # 720p 放大后字形会变。标题只读到「获得」上方，退出位置取实读文字中心。
-    if mark('done', 838,185,1090,296,.84) or result_text('历练成功', (850,206,1070,268)):
-        leave = mark('exit', 601,936,809,1037,.83) or result_text('退出历练', (601,936,809,1037))
-        if leave and (mark('got', 895,253,1033,333) or result_text('获得', (895,253,1033,333))):
+
+    def result_scene(done_mark=None, leave_mark=None, got_mark=None):
+        # 任意分辨率缩放后字形都可能掉分。标题只读到「获得」上方，退出位置取 1920×1080 基准坐标中心。
+        if not (done_mark or result_text('历练成功', (850,206,1070,268))):
+            return None
+        leave = leave_mark or mark('exit', 601,936,809,1037,.83) or result_text('退出历练', (601,936,809,1037))
+        if leave and (got_mark or mark('got', 895,253,1033,333) or result_text('获得', (895,253,1033,333))):
             # 只找首件物品的角标。两种排布同时命中时不能确认倍率。
             two_rows = mark('double', 575,410,687,492,.84)
             one_row = mark('double', 575,494,687,576,.84)
             if two_rows and one_row:
                 return unknown
-            retry_point, label_cost = _retry_cta(frame, task) if in_run else (None, None)
+            retry_point, label_cost = _retry_cta(frame, task) if in_run and frame is not None else (None, None)
             return Scene('result', leave, double_badge=bool(two_rows or one_row),
                          retry_point=retry_point, retry_label_cost=label_cost)
         return unknown
+
+    if done_mark := mark('done', 838,185,1090,296,.84):
+        return result_scene(done_mark)
+    result_checked = False
+    if prefer_result or source_size() == (1280, 720):
+        result_checked = True
+        if (scene := result_scene()) is not None:
+            return scene
+    elif (leave_mark := mark('exit', 601,936,809,1037,.83)) or (got_mark := mark('got', 895,253,1033,333)):
+        result_checked = True
+        if (scene := result_scene(leave_mark=leave_mark, got_mark=None if leave_mark else got_mark)) is not None:
+            return scene
     if mark('payout', 438,246,701,351):
         confirm = mark('confirm', 1040,711,1223,813,.83)
         if not (confirm and mark('confirm_text', 513,337,1039,415)
-                and mark('x1', 673,439,963,521,.85) and mark('x2', 669,567,1004,669,.85)):
+                and mark('x1', 673,439,963,521,.85)):
             return unknown
-        texts = [tuple(w.text.lower() for w in _read(task, frame, roi))
-                 for roi in ((761,451,941,508),(763,585,1013,640))]
-        if texts != [('x30获取奖励',),('x60获取2倍奖励',)]:
+        if not _payout_line(_read(task, frame, (761,451,941,508)), 30):
             return unknown
         energy, cap = _balance(task, frame, 1742)
         if energy is None or frame[746:780, 1028:1070, :3].mean() < 165:
@@ -585,10 +635,14 @@ def recognize(frame, task, hit, in_run=False, target=EXERCISE, *, edge_hit=None,
         # 模板之外核对圆心亮点。切换动画中两行同时亮或都暗时不给出确认目标。
         def dots(y):
             return (frame[y-5:y+6, 1309:1320, :3].min(axis=2) > 93).sum()
-        if one and not two and empty2 and not empty1 and dots(477) >= 45 and dots(611) < 10:
-            return Scene('single', confirm, energy, alternate=empty2, energy_cap=cap)
+        # 1 倍领奖仅要求核实 x30 行与单倍选中态；双倍行未核实时不提供 alternate，禁止切到双倍。
+        if one and not two and not empty1 and dots(477) >= 45 and dots(611) < 10:
+            x2_ok = bool(empty2 and mark('x2', 669,567,1004,669,.85)
+                         and _payout_line(_read(task, frame, (763,585,1013,640)), 60))
+            return Scene('single', confirm, energy, alternate=empty2 if x2_ok else None, energy_cap=cap)
         if two and not one and empty1 and not empty2 and dots(611) >= 45 and dots(477) < 10:
-            return Scene('double', confirm, energy, alternate=empty1, energy_cap=cap)
+            if mark('x2', 669,567,1004,669,.85) and _payout_line(_read(task, frame, (763,585,1013,640)), 60):
+                return Scene('double', confirm, energy, alternate=empty1, energy_cap=cap)
         return unknown
 
     if hit('combat_clock',870,140,999,214,.74):
@@ -624,6 +678,8 @@ def recognize(frame, task, hit, in_run=False, target=EXERCISE, *, edge_hit=None,
                 pass  # 无距离读数时仍复核标记，不将未知判定为近点。
         if view.reward_distance is not None and view.reward_distance > 5 and watching(frame):
             return unknown
+        if view.page == 'unknown' and not result_checked:
+            return result_scene() or unknown
         return view
     if mark('start', 1021,505,1223,630,.86):
         return Scene('open_prompt') if key else Scene(detail='看到了开启历练，没认出交互键')
@@ -635,7 +691,12 @@ def recognize(frame, task, hit, in_run=False, target=EXERCISE, *, edge_hit=None,
         return _difficulty(frame,task,hit,target,None)
     if key:
         return Scene(detail='看到了交互键，没认出开启历练')
-    return training_targets.recognize(frame, task, hit, target, bright_key=bright_key, landing=landing)
+    view = training_targets.recognize(frame, task, hit, target, bright_key=bright_key, landing=landing)
+    if view.page == 'unknown' and not result_checked:
+        scene = result_scene()
+        if scene is not None:
+            return scene
+    return view
 
 
 def wait_for_clock(hit):
@@ -681,12 +742,19 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
     picked = [False]
     raw_sample = sample
     landing = False
+    try:
+        supports_prefer = 'prefer_result' in signature(raw_sample).parameters
+    except (TypeError, ValueError):
+        supports_prefer = False
 
-    def sample(reward=False):
+    def sample(reward=False, *, prefer_result=False):
         try:
+            kwargs = {}
             if landing:
-                return raw_sample(reward, landing=True)
-            return raw_sample(reward)
+                kwargs['landing'] = True
+            if prefer_result and supports_prefer:
+                kwargs['prefer_result'] = True
+            return raw_sample(reward, **kwargs) if kwargs else raw_sample(reward)
         except TargetUnavailable as error:
             if picked[0]:
                 raise
@@ -714,7 +782,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
         stable_world = stable_prompt = False
         while loader.now() < until:
             guard()
-            view = sample(reward)
+            view = sample(reward, prefer_result=accepted == {'result'})
             if loader.wait(view.detail if view.page == 'loading' else None):
                 last = None
                 retry_prompt = False
@@ -813,7 +881,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
         check()
         journal.assert_clear()
         seen = recoveries()
-        fresh = sample(reward)
+        fresh = sample(reward, prefer_result=view.page == 'result')
         if view.page == fresh.page == 'result':
             fresh = replace(fresh, retry_point=None, retry_label_cost=None)
         if not _same_view(view, fresh) or (view.page == 'open_prompt' and seen != recoveries()):
@@ -1676,7 +1744,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
             and result.retry_point and retry_price_ok):
         check_budget()
         journal.assert_clear()
-        if sample(True) != result:
+        if sample(True, prefer_result=True) != result:
             raise RuntimeError('再来一次按钮或结算页已变化，未提交续战')
         retry_token = journal.begin(ActionPlan(
             'training','training_restart','result','training_retry',
@@ -1740,7 +1808,7 @@ def open_session(task, native, lease, *, target, settings, navigable=False, auto
             return frame if view.page in (*TURNS, 'reward_world', 'reward_search_world', 'reward_walk', 'reward_adjacent') else None
         return turn_rate.ready(native, picture, check, task.sleep)
 
-    def sample(reward=False, *, leaving=False, with_frame=False, landing=False):
+    def sample(reward=False, *, leaving=False, with_frame=False, landing=False, prefer_result=False):
         nonlocal checked, turn_last, turn_pending, marker_last, near_hint
         guard()
         frame = read_frame(gate, task, native, guard)
@@ -1795,7 +1863,7 @@ def open_session(task, native, lease, *, target, settings, navigable=False, auto
         view = recognize(frame, task, hit, reward, target, edge_hit=edge_hit if reward else None,
                          marker_evidence=evidence, near_hint=near_hint, glow=glow if reward else None,
                          shape=shape if reward else None,
-                         bright_key=bright_key, plain_key=plain_key, landing=landing)
+                         bright_key=bright_key, plain_key=plain_key, landing=landing, prefer_result=prefer_result)
         if (reward and view.page in ('reward_walk','reward_adjacent') and view.reward_marker is not None
                 and not view.reward_recovered and not view.reward_loops):
             near_hint = view.reward_marker
