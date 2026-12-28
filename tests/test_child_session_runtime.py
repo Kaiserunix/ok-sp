@@ -222,6 +222,7 @@ def local_clock():
 class ChildSessionRuntimeTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(local_clock())
+        self.enterContext(patch("ok.child_session.win_api.child_session_id", return_value=None))
         self.addCleanup(rt.INTERRUPTIONS.clear)
 
     def save_hooks(self, owner, *names):
@@ -826,6 +827,246 @@ class ChildSessionRuntimeTests(unittest.TestCase):
                 self.assertIsNone(rt.find_launcher(str(Path(empty_tmp) / "missing.exe"), env={}))
             self.assertIsNone(rt.find_launcher("", env={}))
 
+    def test_find_launcher_keeps_cn_and_global_separate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for edition, other in (("Global", "CN"), ("CN", "Global")):
+                root = Path(tmp) / ("SilverPalaceLauncher" + edition)
+                game = root / "Silver Palace" / "SilverPalace" / "Binaries" / "Win64" / GAME_EXE
+                game.parent.mkdir(parents=True)
+                game.touch()
+                version = root / "1.2.8.2416"
+                version.mkdir()
+                (version / f"SilverPalaceLauncher{other}.exe").touch()
+                self.assertIsNone(rt.find_launcher(game, env={}))
+                matching = version / f"SilverPalaceLauncher{edition}.exe"
+                matching.touch()
+                self.assertEqual(Path(rt.find_launcher(game, env={})), matching)
+                (root / "Launcher.exe").touch()
+                self.assertEqual(Path(rt.find_launcher(game, env={})), root / "Launcher.exe")
+                self.assertEqual(Path(rt.find_launcher(game, env={rt.LAUNCHER_ENV: str(matching)})), matching)
+
+    def test_custom_install_refuses_mixed_launcher_versions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / GAME_EXE
+            for edition in ("Global", "CN"):
+                path = root / edition / f"SilverPalaceLauncher{edition}.exe"
+                path.parent.mkdir()
+                path.touch()
+                found = rt.find_launcher(game, env={})
+                if edition == "Global":
+                    self.assertEqual(Path(found), path)
+                else:
+                    self.assertIsNone(found)
+            # 混装目录里即使还有通用 Launcher.exe 或显式环境变量指定该通用入口，也必须拒绝。
+            generic = root / "Launcher.exe"
+            generic.touch()
+            self.assertIsNone(rt.find_launcher(game, env={}))
+            with self.assertRaises(RuntimeError):
+                rt.find_launcher(game, env={rt.LAUNCHER_ENV: str(generic)})
+
+    def test_find_launcher_refuses_opposite_edition_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for edition, other in (("Global", "CN"), ("CN", "Global")):
+                game = Path(tmp) / ("SilverPalaceLauncher" + edition) / "Silver Palace" / GAME_EXE
+                game.parent.mkdir(parents=True)
+                game.touch()
+                wrong = Path(tmp) / f"SilverPalaceLauncher{other}.exe"
+                wrong.touch()
+                with self.assertRaises(RuntimeError):
+                    rt.find_launcher(game, env={rt.LAUNCHER_ENV: str(wrong)})
+                # 同一路径同时含 Global 目录与 CN 文件名（或反向）也必须拒绝。
+                mixed = Path(tmp) / ("SilverPalaceLauncher" + edition) / f"SilverPalaceLauncher{other}.exe"
+                mixed.touch()
+                with self.assertRaises(RuntimeError):
+                    rt.find_launcher(game, env={rt.LAUNCHER_ENV: str(mixed)})
+
+    def test_custom_generic_launcher_preserves_unique_edition_and_refuses_old_agent(self):
+        from ok.core.events import communicate
+        calls = []
+        for mocker in start_parts(calls):
+            self.enterContext(mocker)
+        emit = self.enterContext(patch.object(communicate.starting_emulator, "emit"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "CustomDir"
+            root.mkdir()
+            game = root / GAME_EXE
+            game.touch()
+            generic = root / "Launcher.exe"
+            generic.touch()
+            (root / "SilverPalaceLauncherGlobal.exe").touch()
+            self.assertEqual(Path(rt.find_launcher(game, env={})), generic)
+            self.assertEqual(rt._edition_near_launcher(str(generic)), "global")
+            dm = SimpleNamespace(**APPLIED, get_exe_path=lambda device: str(game))
+            # 1) Custom dir with Launcher.exe + unique Global exe still refuses open CN window.
+            client = LauncherClient()
+            client.call = Mock(return_value={
+                "ok": True, "launcher_found": True, "startable": True, "edition_guard": True,
+                "hwnd": 101, "launcher_exe": "silverpalacelaunchercn.exe", "launcher_title": "白银之城",
+            })
+            with patch.object(rt, "_f10_pressed", return_value=False), \
+                    patch("ok.og", SimpleNamespace(device_manager=dm)):
+                self.assertFalse(rt.start_game_via_launcher(SimpleNamespace(_cancelled=lambda: False), client, {}))
+            self.assertEqual([call.args[0] for call in client.call.call_args_list], ["launcher_info"])
+            self.assertEqual(client.call.call_args_list[0].kwargs, {"expected_edition": "global"})
+            self.assertIn("版本不符", emit.call_args.args[1])
+            # 2) Old agent without edition_guard=True is refused BEFORE sending launcher_start.
+            emit.reset_mock()
+            client2 = LauncherClient()
+            client2.call = Mock(return_value={
+                "ok": True, "launcher_found": True, "startable": True,
+                "hwnd": 101, "launcher_exe": "silverpalacelauncherglobal.exe", "launcher_title": "白银之城Global",
+            })
+            with patch.object(rt, "_f10_pressed", return_value=False), \
+                    patch("ok.og", SimpleNamespace(device_manager=dm)):
+                self.assertFalse(rt.start_game_via_launcher(SimpleNamespace(_cancelled=lambda: False), client2, {}))
+            self.assertEqual([call.args[0] for call in client2.call.call_args_list], ["launcher_info"])
+            self.assertFalse(calls)
+            self.assertIn("旧版本", emit.call_args.args[1])
+            # 3) Missing launcher_exe/launcher_title in reply is also refused when edition is expected.
+            self.assertIsNotNone(rt._wrong_launcher_edition({"launcher_found": True, "startable": True}, "global"))
+
+    def test_cross_edition_open_launcher_is_refused_on_host_and_agent(self):
+        import src.child_session_agent as aw
+        from ok.core.events import communicate
+        # Agent side: refuse CN window when Global expected, and Global window when CN expected.
+        for expected, exe, title in (
+                ("global", "SilverPalaceLauncherCN.exe", "白银之城"),
+                ("cn", "SilverPalaceLauncherGlobal.exe", "白银之城Global")):
+            with self.subTest(agent_expected=expected):
+                with patch.object(aw, "_visible_launcher_windows", return_value=[(101, exe.casefold(), title)]):
+                    res = aw._launcher_control_on_sta(True, expected_edition=expected)
+                self.assertFalse(res["ok"])
+                self.assertTrue(res.get("wrong_edition"))
+                self.assertFalse(res.get("invoked"))
+        # Agent side: refuse hwnd change on launcher_start.
+        with patch.object(aw, "_visible_launcher_windows",
+                          return_value=[(202, "silverpalacelauncherglobal.exe", "白银之城Global")]):
+            res = aw._launcher_control_on_sta(True, expected_edition="global", expected_hwnd=101)
+        self.assertFalse(res["ok"])
+        self.assertFalse(res.get("invoked"))
+        # Host side: refuse cross-edition open launcher without calling launcher_start.
+        calls = []
+        for mocker in start_parts(calls):
+            self.enterContext(mocker)
+        emit = self.enterContext(patch.object(communicate.starting_emulator, "emit"))
+        for edition, wrong_exe, wrong_title in (
+                ("Global", "silverpalacelaunchercn.exe", "白银之城"),
+                ("CN", "silverpalacelauncherglobal.exe", "白银之城Global")):
+            with self.subTest(host_expected=edition):
+                game = f"C:/Program Files/SilverPalaceLauncher{edition}/Silver Palace/{GAME_EXE}"
+                launcher = f"C:/Program Files/SilverPalaceLauncher{edition}/Launcher.exe"
+                dm = SimpleNamespace(**APPLIED, get_exe_path=lambda device, g=game: g)
+                client = LauncherClient()
+                client.call = Mock(return_value={
+                    "ok": True, "launcher_found": True, "startable": True,
+                    "hwnd": 101, "launcher_exe": wrong_exe, "launcher_title": wrong_title,
+                })
+                emit.reset_mock()
+                calls.clear()
+                with patch.object(rt, "find_launcher", return_value=launcher), \
+                        patch.object(rt, "_f10_pressed", return_value=False), \
+                        patch("ok.og", SimpleNamespace(device_manager=dm)):
+                    self.assertFalse(rt.start_game_via_launcher(SimpleNamespace(_cancelled=lambda: False), client, {}))
+                self.assertEqual([call.args[0] for call in client.call.call_args_list], ["launcher_info"])
+                self.assertFalse(calls)
+                self.assertIn("版本不符", emit.call_args.args[1])
+
+    def test_wts_api_caches_signatures_and_pointer_type(self):
+        import ctypes
+        if getattr(ctypes, "WinDLL", None) is None:
+            self.skipTest("Windows only")
+        first = rt._get_wts_api()
+        second = rt._get_wts_api()
+        self.assertIsNotNone(first)
+        self.assertIs(first, second)
+        wts, _ = first
+        self.assertEqual(wts.WTSFreeMemory.argtypes, [ctypes.c_void_p])
+        self.assertIsNone(wts.WTSFreeMemory.restype)
+        self.assertEqual(len(wts.WTSEnumerateProcessesW.argtypes), 5)
+
+    def test_launcher_scan_requires_active_child_and_matching_agent(self):
+        identity = SimpleNamespace(session=2, agent_pid=12)
+        with patch("psutil.process_iter") as scan, \
+                patch("ok.child_session.win_api.child_session_id") as active, \
+                patch("ok.child_session.win_api.process_session_id") as session_of, \
+                patch.object(rt, "_wts_session_map", return_value={}):
+            for active.return_value, session_of.return_value in ((None, 2), (3, 2), (2, 1), (2, None)):
+                self.assertIsNone(rt._launcher_conflict(identity, "D:/Game/Launcher.exe"))
+            scan.assert_not_called()
+
+    def test_launcher_conflict_uses_wts_fallback_and_alerts_on_silent_start(self):
+        identity = SimpleNamespace(session=6, agent_pid=17676)
+        with patch("ok.child_session.win_api.child_session_id", return_value=6), \
+                patch("ok.child_session.win_api.process_session_id", return_value=None), \
+                patch.object(rt, "_wts_session_map", return_value={17676: 6, 54552: 4}), \
+                patch("psutil.process_iter", return_value=[
+                    SimpleNamespace(info={"name": "SilverPalaceLauncherGlobal.exe"}, pid=54552)]):
+            self.assertEqual(
+                rt._launcher_conflict(identity, "D:/Game/Launcher.exe"),
+                (4, "SilverPalaceLauncherGlobal.exe"),
+            )
+        calls = []
+        for mocker in start_parts(calls):
+            self.enterContext(mocker)
+        controller = SimpleNamespace(_cancelled=lambda: False, _ok_silent_start=True)
+        dm = SimpleNamespace(**APPLIED, get_exe_path=lambda device: "D:/Game/" + GAME_EXE)
+        client = LauncherClient()
+        client.call = Mock(return_value={"launcher_found": False})
+        with patch.object(rt, "find_launcher", return_value="D:/Game/Launcher.exe"), \
+                patch.object(rt, "_f10_pressed", return_value=False), \
+                patch.object(rt, "_launcher_conflict", return_value=(4, "SilverPalaceLauncherGlobal.exe")), \
+                patch.object(rt, "_switch_user_message") as alert, \
+                patch("ok.og", SimpleNamespace(device_manager=dm)):
+            self.assertFalse(rt.start_game_via_launcher(controller, client, {}))
+        self.assertEqual([call.args[0] for call in client.call.call_args_list], ["launcher_info"])
+        self.assertFalse(calls)
+        alert.assert_called_once()
+        self.assertIn("会话 4", alert.call_args.args[0])
+        self.assertIn("SilverPalaceLauncherGlobal.exe", alert.call_args.args[0])
+
+    def test_cross_session_tray_conflict_stops_before_launch(self):
+        from ok.core.events import communicate
+        calls = []
+        for mocker in start_parts(calls):
+            self.enterContext(mocker)
+        controller = SimpleNamespace(_cancelled=lambda: False)
+        launcher = "D:/Game/Launcher.exe"
+        self.enterContext(patch.object(rt, "find_launcher", return_value=launcher))
+        self.enterContext(patch.object(rt, "_f10_pressed", return_value=False))
+        self.enterContext(patch("ok.child_session.win_api.child_session_id", return_value=2))
+        self.enterContext(patch("ok.child_session.win_api.process_session_id",
+                                side_effect=lambda pid: 2 if pid == 12 else pid))
+        emit = self.enterContext(patch.object(communicate.starting_emulator, "emit"))
+        scan = self.enterContext(patch("psutil.process_iter"))
+        for name, session, path, conflict in (
+                ("SilverPalaceLauncherGlobal.exe", 1, None, True),
+                ("SilverPalaceLauncherCN.exe", 3, None, True),
+                ("Launcher.exe", 1, launcher.upper(), True),
+                ("Launcher.exe", 1, "D:/Other/Launcher.exe", False),
+                ("SilverPalaceLauncherGlobal.exe", 2, None, False),
+                ("SilverPalaceMonitorCN.exe", 1, None, False),
+                (None, None, None, False)):
+            with self.subTest(name=name, session=session, path=path):
+                dm = SimpleNamespace(**APPLIED, get_exe_path=lambda device: "D:/Game/" + GAME_EXE)
+                client = LauncherClient()
+                client.call = Mock(side_effect=[{"launcher_found": False}, {"ok": True},
+                                                {"launcher_found": True, "startable": True}, {"invoked": True}])
+                scan.return_value = [SimpleNamespace(info={"name": name}, pid=session, exe=lambda: path)] if name else []
+                emit.reset_mock()
+                calls.clear()
+                with patch("ok.og", SimpleNamespace(device_manager=dm)):
+                    self.assertEqual(rt.start_game_via_launcher(controller, client, {}), not conflict)
+                commands = [call.args[0] for call in client.call.call_args_list]
+                if conflict:
+                    self.assertEqual(commands, ["launcher_info"])
+                    self.assertFalse(calls)
+                    message = emit.call_args.args[1]
+                    for part in (name, f"会话 {session}", "宿主机", "系统托盘", "彻底退出", "重试"):
+                        self.assertIn(part, message)
+                else:
+                    self.assertEqual(commands, ["launcher_info", "launch", "launcher_info", "launcher_start"])
+
     def test_launcher_start_flow_launches_waits_and_clicks_only_when_startable(self):
         calls = []
         for mocker in start_parts(calls):
@@ -857,7 +1098,8 @@ class ChildSessionRuntimeTests(unittest.TestCase):
             hwnd_window=SimpleNamespace(exists=True),
         )
         startable = {"ok": True, "launcher_found": True, "startable": True,
-                     "status": "开始游戏", "invoked": False}
+                     "launcher_exe": "silverpalacelaunchercn.exe", "launcher_title": "白银之城",
+                     "edition_guard": True, "status": "开始游戏", "invoked": False}
         with tempfile.TemporaryDirectory() as tmp:
             launcher = Path(tmp) / "SilverPalaceLauncherCN.exe"
             launcher.write_bytes(b"")
@@ -881,13 +1123,17 @@ class ChildSessionRuntimeTests(unittest.TestCase):
             self.assertEqual([c[0] for c in calls], ["launcher_info", "launcher_start", "stable"])
             # Running -> never clicks start, proceeds to wait for existing game window.
             calls.clear(); vars(dm).pop('_ok_game_start', None)  # 与上一次启动无关
-            running = {"ok": True, "launcher_found": True, "startable": False, "status": "游戏运行中", "invoked": False}
+            running = {"ok": True, "launcher_found": True, "startable": False,
+                       "launcher_exe": "silverpalacelaunchercn.exe", "launcher_title": "白银之城",
+                       "edition_guard": True, "status": "游戏运行中", "invoked": False}
             client = Client([running])
             self.assertTrue(rt.start_game_via_launcher(Controller(), client, device))
             self.assertEqual([c[0] for c in calls], ["launcher_info", "stable"])
             # Covered/foreground refusal -> false, no stable wait.
             calls.clear(); vars(dm).pop('_ok_game_start', None)  # 与上一次启动无关
-            refused = {"ok": True, "launcher_found": True, "startable": True, "status": "开始游戏", "invoked": False}
+            refused = {"ok": True, "launcher_found": True, "startable": True,
+                       "launcher_exe": "silverpalacelaunchercn.exe", "launcher_title": "白银之城",
+                       "edition_guard": True, "status": "开始游戏", "invoked": False}
             class Refuse(Client):
                 def call(self, cmd, **kwargs):
                     calls.append((cmd, kwargs))
@@ -1261,6 +1507,12 @@ class ChildSessionRuntimeTests(unittest.TestCase):
         self.assertEqual([item[0] for item in found], [1, 2])
         self.assertEqual(found[0], (1, 'silverpalacelaunchercn.exe', '白银之城'))
         self.assertEqual(found[1], (2, 'launcher.exe', '白银之城 - 其他'))
+        windows[1] = (True, aw.LAUNCHER_CLASS, '白银之城Global')
+        global_ps = SimpleNamespace(Process=lambda pid: SimpleNamespace(
+            exe=lambda: 'D:/Game/SilverPalaceLauncherGlobal.exe' if pid == 101 else 'other.exe'))
+        self.assertEqual(aw._visible_launcher_windows(gui, process, global_ps),
+                         [(1, 'silverpalacelauncherglobal.exe', '白银之城Global')])
+        windows[1] = (True, aw.LAUNCHER_CLASS, '白银之城')
         # A second window with matching class/title whose process identity cannot
         # be read is reported as a sentinel, which makes the target ambiguous.
         process5 = SimpleNamespace(GetWindowThreadProcessId=lambda h: (0, 101 if h == 1 else 105))
