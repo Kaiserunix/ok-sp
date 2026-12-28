@@ -15,6 +15,7 @@ from src.daily_flow.menu import TODO_LOCKED
 from src.daily import Observation
 from src.daily_flow.journal import PendingOperationError, classify_block
 from src.daily_flow.window_retry import UNCLEAR_INPUT
+from src.estate_run import ENTRY_UNSTABLE_NOTE
 from src.gacha import PROBLEMS as GACHA_PROBLEMS
 
 # ---- 脱敏。显示、复制和保存共用。 ----
@@ -550,7 +551,7 @@ KNOWN = tuple((re.compile(pattern, re.S), kind, reason, action) for pattern, kin
      r'|已 \d+ 次走过目标，最近仍有 \d+ 米，目标可能在楼上或楼下，已停下', _S, None, '手动走到目标附近后再启动'),
     (r'走向目标超过 \d+ 秒.{0,20}，已停下', _O, None, '手动走到目标附近后再启动'),
     (r'画面一直没有更新，已松键停下', _S, None, RECONNECT),
-    (r'已到城市地产但读数持续变化未稳定，未领取，返回主界面', _N, None, ''),
+    (re.escape(ENTRY_UNSTABLE_NOTE), _N, None, ''),
     # 地产协助
     (r'没有认出大世界或主菜单，没去派协助|主菜单里没找到「城中动向」|城中动向里没找到「地产」', _U, None, '回到大世界后再启动'),
     (r'没有认出现在的画面，没有继续返回', _U, None, RETURN_HOME),

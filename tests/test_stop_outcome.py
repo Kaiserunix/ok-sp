@@ -1373,6 +1373,11 @@ class KnownTextTests(unittest.TestCase):
         from src.daily_flow.menu import TODO_LOCKED
         self.assertEqual(known_cause(TODO_LOCKED).kind, Kind.NOT_RUN)
 
+    def test_estate_unstable_entry_stop_uses_shared_constant(self):
+        from src.daily_flow.failure import Kind, known_cause
+        from src.estate_run import ENTRY_UNSTABLE_NOTE
+        self.assertEqual(known_cause(f'{ENTRY_UNSTABLE_NOTE}。').kind, Kind.NOT_SUBMITTED)
+
     def test_every_known_message_still_exists_in_the_source(self):
         """原文改了就在这里失败，而不是悄悄变成「原因未确定」。"""
         import re

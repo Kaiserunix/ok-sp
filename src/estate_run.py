@@ -25,6 +25,7 @@ ENTRY_TOTAL = ENTRY_SECONDS + EXTRA_ROUNDS * ROUND_SECONDS
 STOP_REASONS = frozenset({MARKER, CONFLICT})
 NEXT_PAGE = {ESTATE: CITY, CITY: MENU, MENU: HOME}
 TAKEOVER = '接手提示：请手动关闭弹窗或等待加载结束，返回主界面后再运行。'
+ENTRY_UNSTABLE_NOTE = '已到城市地产但读数持续变化未稳定，未领取，返回主界面'
 
 # 只接受指定区域内唯一的 OCR 按钮。坐标来自归一化的客户区。
 TARGETS = {CITY: (318, 552, 507, 623), '地产': (414, 556, 631, 619),
@@ -209,17 +210,21 @@ class EstateRun:
             self.entry_diagnostic = (f'{what}，未领取，累计 {now - self.stage_start:.1f} 秒，'
                                      f'追加复核 {self.rounds} 轮')
         diag = self.diagnosis() or '未取得拒绝分类'
-        detail = '' if clear_stale_reject else f'（{diag}）'
         self.incomplete_evidence = True
         if stable in NEXT_PAGE:
-            what = what or {ESTATE: '已到城市地产，入页时限已到', CITY: '页面未切换，仍在城中动向',
-                            MENU: '页面已退回主菜单'}[stable]
-            self.notes.append(f'{what}{detail}，未领取，返回主界面。')
+            if clear_stale_reject and stable == ESTATE:
+                self.notes.append(f'{ENTRY_UNSTABLE_NOTE}。')
+            else:
+                what = what or {ESTATE: '已到城市地产，入页时限已到', CITY: '页面未切换，仍在城中动向',
+                                MENU: '页面已退回主菜单'}[stable]
+                detail = '' if clear_stale_reject else f'（{diag}）'
+                self.notes.append(f'{what}{detail}，未领取，返回主界面。')
             self.returning = True
             return self._send(ESC, NEXT_PAGE[stable], now)
         self.finished = True
         if stable == HOME:
             self.home = True
+            detail = '' if clear_stale_reject else f'（{diag}）'
             self.notes.append(f'页面已回到主界面{detail}，未领取。')
             return
         self.notes.append(f'未确认城市地产（{diag}），未领取，已停止输入。{TAKEOVER}')
