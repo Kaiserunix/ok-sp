@@ -1492,15 +1492,25 @@ def _edition_near_launcher(launcher):
 
 def _wrong_launcher_edition(info, expected_edition):
     """宿主侧双保险校验，防止旧 agent 或已打开的另一服启动器跨服误点。"""
-    if not expected_edition or not isinstance(info, dict) or not info.get("launcher_found"):
+    if not isinstance(info, dict) or not info.get("launcher_found"):
         return None
     if info.get("wrong_edition"):
         return info.get("reason") or f"launcher edition mismatch: expected {expected_edition}"
-    exe = info.get("launcher_exe") or ""
-    title = info.get("launcher_title") or ""
-    actual = launcher_edition(exe, title)
+    launcher_path = str(info.get("launcher_path") or "").strip()
+    exe = str(info.get("launcher_exe") or "").strip()
+    title = str(info.get("launcher_title") or "")
+    if launcher_path and exe:
+        path_base = launcher_path.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+        if path_base != exe.casefold():
+            return f"启动器进程路径与可执行文件名不一致（{launcher_path} vs {exe}）"
+    target = launcher_path or exe
+    if launcher_edition_conflict(target, title) or launcher_edition_conflict(exe, title):
+        return f"检测到包含冲突国服/国际服标识的启动器（{target or title}）"
+    if not expected_edition:
+        return None
+    actual = launcher_edition(target, title)
     if actual != expected_edition:
-        return f"检测到与当前配置不符或身份不明的启动器（预期 {expected_edition}，实际 {actual or exe or title or 'unknown'}）"
+        return f"检测到与当前配置不符或身份不明的启动器（预期 {expected_edition}，实际 {actual or target or title or 'unknown'}）"
     return None
 
 

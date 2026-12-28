@@ -972,6 +972,92 @@ class ChildSessionRuntimeTests(unittest.TestCase):
                 self.assertFalse(calls)
                 self.assertIn("版本不符", emit.call_args.args[1])
 
+    def test_generic_launcher_uses_verified_full_path_for_cn_global_and_mixed_identities(self):
+        import src.child_session_agent as aw
+
+        # 1) _visible_launcher_entries preserves verified full process path alongside basename.
+        windows = {1: (True, aw.LAUNCHER_CLASS, "白银之城"), 2: (True, aw.LAUNCHER_CLASS, "白银之城")}
+        def enum(cb, param):
+            for hwnd in windows:
+                cb(hwnd, param)
+        gui = SimpleNamespace(EnumWindows=enum,
+                              IsWindowVisible=lambda h: windows[h][0],
+                              GetClassName=lambda h: windows[h][1],
+                              GetWindowText=lambda h: windows[h][2])
+        process = SimpleNamespace(GetWindowThreadProcessId=lambda h: (0, 100 + h))
+        paths = {
+            101: r"C:\Program Files\SilverPalaceLauncherCN\Launcher.exe",
+            102: r"D:\Games\SilverPalaceLauncherGlobal\Launcher.exe",
+        }
+        ps = SimpleNamespace(Process=lambda pid: SimpleNamespace(exe=lambda p=pid: paths[p]))
+        entries = aw._visible_launcher_entries(gui, process, ps)
+        self.assertEqual(entries, [
+            (1, "launcher.exe", "白银之城", paths[101]),
+            (2, "launcher.exe", "白银之城", paths[102]),
+        ])
+
+        # 2) Generic Launcher.exe in CN/Global root with plain title is accepted on both agent & host.
+        fake_rect = SimpleNamespace(left=100, top=200, right=300, bottom=260)
+        fake_button = SimpleNamespace(GetCurrentPropertyValue=lambda prop: True)
+        fake_root = SimpleNamespace(FindFirst=lambda *a: fake_button)
+        fake_uia = SimpleNamespace(ElementFromHandle=lambda h: fake_root,
+                                   CreatePropertyCondition=lambda *a: None)
+        fake_uia_mod = SimpleNamespace(CUIAutomation="c", IUIAutomation="i",
+                                       UIA_ClassNamePropertyId=1, TreeScope_Descendants=2,
+                                       UIA_IsEnabledPropertyId=3)
+        fake_comtypes = SimpleNamespace(client=SimpleNamespace(
+            GetModule=lambda name: fake_uia_mod,
+            CreateObject=lambda *a, **kw: fake_uia,
+        ))
+        for expected, full_path in (
+                ("cn", r"C:\Program Files\SilverPalaceLauncherCN\Launcher.exe"),
+                ("global", r"D:\Games\SilverPalaceLauncherGlobal\Launcher.exe")):
+            with self.subTest(generic_accept=expected):
+                with patch.object(aw, "_visible_launcher_entries",
+                                  return_value=[(101, "launcher.exe", "白银之城", full_path)]), \
+                        patch.dict(sys.modules, {"win32gui": SimpleNamespace(), "comtypes": fake_comtypes,
+                                                 "comtypes.client": fake_comtypes.client}), \
+                        patch.object(aw, "_launcher_button_status", return_value=("开始游戏", fake_rect)):
+                    res = aw._launcher_control_on_sta(False, expected_edition=expected)
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["launcher_exe"], "launcher.exe")
+                self.assertEqual(res["launcher_path"], full_path)
+                self.assertTrue(res["edition_guard"])
+                self.assertIsNone(rt._wrong_launcher_edition(res, expected))
+                other = "global" if expected == "cn" else "cn"
+                self.assertIsNotNone(rt._wrong_launcher_edition(res, other))
+
+        # 3) Unknown generic path & mixed CN/Global identifiers are still refused on both agent & host.
+        for label, expected, exe, full_path, title in (
+                ("unknown_generic", "cn", "launcher.exe", r"D:\CustomDir\Launcher.exe", "白银之城"),
+                ("mixed_path_title", "cn", "launcher.exe",
+                 r"C:\Program Files\SilverPalaceLauncherCN\Launcher.exe", "白银之城Global"),
+                ("mixed_path_title_no_expected", None, "launcher.exe",
+                 r"C:\Program Files\SilverPalaceLauncherCN\Launcher.exe", "白银之城Global"),
+                ("mixed_path_exe", "global", "silverpalacelauncherglobal.exe",
+                 r"C:\Program Files\SilverPalaceLauncherCN\SilverPalaceLauncherGlobal.exe", "白银之城Global")):
+            with self.subTest(refuse=label):
+                with patch.object(aw, "_visible_launcher_entries",
+                                  return_value=[(101, exe, title, full_path)]), \
+                        patch.dict(sys.modules, {"win32gui": SimpleNamespace()}):
+                    res = aw._launcher_control_on_sta(True, expected_edition=expected)
+                self.assertFalse(res["ok"])
+                self.assertTrue(res.get("wrong_edition"))
+                self.assertFalse(res.get("invoked"))
+                host_payload = {
+                    "launcher_found": True, "startable": True,
+                    "launcher_exe": exe, "launcher_path": full_path, "launcher_title": title,
+                }
+                self.assertIsNotNone(rt._wrong_launcher_edition(host_payload, expected))
+
+        # 4) Host also rejects mismatched launcher_path vs launcher_exe basename.
+        self.assertIsNotNone(rt._wrong_launcher_edition({
+            "launcher_found": True, "startable": True,
+            "launcher_exe": "silverpalacelauncherglobal.exe",
+            "launcher_path": r"C:\Program Files\SilverPalaceLauncherCN\Launcher.exe",
+            "launcher_title": "白银之城",
+        }, "cn"))
+
     def test_wts_api_caches_signatures_and_pointer_type(self):
         import ctypes
         if getattr(ctypes, "WinDLL", None) is None:
