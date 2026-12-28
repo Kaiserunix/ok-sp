@@ -62,7 +62,7 @@ def migrate_config(raw, config):
     if '重案回顾（每周）' in raw:
         # config 已合并了新默认值；只有旧文件里还没有新键时才继承旧开关。
         if WEEKLY_TOGGLE not in raw:
-            config[WEEKLY_TOGGLE] = raw.get('重案回顾（每周）') is True
+            dict.__setitem__(config, WEEKLY_TOGGLE, raw.get('重案回顾（每周）') is True)
             notes.append('已将旧重案回顾设置「重案回顾（每周）」迁移为「自动重案回顾」')
         raw.pop('重案回顾（每周）', None)
         config.pop('重案回顾（每周）', None)
@@ -101,7 +101,9 @@ def preview(daily, config, shared, estimate):
         other = extras.task_of(daily, key)
         if other is None:
             continue
-        settings = other.config
+        settings = getattr(other, 'config', None)
+        if not isinstance(settings, dict):
+            continue
         count = settings.get('领取次数', 0)
         if key == '希尔伯特旅馆' and settings.get(hotel_special.CFG_CLAIM_REWARD) is True:
             runs = settings.get('刷取次数', 1)
@@ -112,7 +114,10 @@ def preview(daily, config, shared, estimate):
         elif key == '速清空闲行程':
             total += reward_budget.idle_limit(settings) * coffee_reward.COST
         elif key == '自动刷狼人':
-            total += street_hunt.settings(settings).claims * street_hunt.DEAREST
+            try:
+                total += street_hunt.settings(settings).claims * street_hunt.DEAREST
+            except (TypeError, ValueError):
+                continue
         elif key in ('咖啡工坊', '红藤秘弈') and type(count) is int and 0 <= count <= 10:
             total += count * (coffee_reward.COST if key == '咖啡工坊' else vine_reward.COST)
     if energy.journal_locked:
@@ -333,6 +338,7 @@ class DailyUnifiedTask(BaseSPTask):
         if type(getattr(capture, 'capture_hwnd', None)) is not int or not capture.capture_hwnd:
             return
         from src.daily_flow.journal import affects, blocks_all_inputs
+        from src.daily_flow.mode_prompt import dialog_buttons
         from src.daily_flow.modules import hotel_free
         from src.daily_flow.modules.go_home import full_page
         from src.daily_flow.modules.menu_rewards import TURNS, page_turn
@@ -340,7 +346,7 @@ class DailyUnifiedTask(BaseSPTask):
         from src.resolution import normalize_frame
 
         frame = normalize_frame(capture.get_frame())
-        if frame is None:
+        if frame is None or dialog_buttons(frame):
             return
         start = self.daily_start_page(frame)
         if start in (HOME, MENU):
@@ -420,7 +426,8 @@ class DailyUnifiedTask(BaseSPTask):
 
             def guard():
                 gateway.journal.assert_clear()
-                if gateway.journal.scoped_records() != {pending.kind: pending}:
+                expected = {} if pending is None else {pending.kind: pending}
+                if gateway.journal.scoped_records() != expected:
                     raise RuntimeError('待核验记录与本次回执不匹配，保留原记录。')
                 if INTERRUPTIONS.hard_stop or INTERRUPTIONS.blocked:
                     raise RuntimeError(INTERRUPTIONS.hard_stop or INTERRUPTIONS.blocked)
@@ -448,7 +455,7 @@ class DailyUnifiedTask(BaseSPTask):
                 if loader.wait(loading_percent(read.frame, self)):
                     previous = None
                     continue
-                if confirmed and previous and (same_snapshot(previous, view) if can_return else previous == view):
+                if confirmed and previous and same_snapshot(previous, view):
                     return confirmed
                 if exit_page and not confirmed:
                     if loading and view.page == UNKNOWN:    # 按了 Esc 会先过一张过场画面，只等不按，至少等 10 秒
@@ -459,7 +466,7 @@ class DailyUnifiedTask(BaseSPTask):
                         return None
                     if loader.spent and view.page == exited:
                         return None
-                    if previous == view:
+                    if previous and same_snapshot(previous, view):
                         native.send_reward_esc(guard)
                         exited = view.page
                         loader.reset()
@@ -473,7 +480,7 @@ class DailyUnifiedTask(BaseSPTask):
             if can_return and not pending:
                 world_only = next_module is not None and not getattr(next_module, 'supports_menu', False)
                 here = self._return_daily(driver, can_return, world_only=world_only)
-                return 'home' if here == HOME else 'menu'
+                return 'home' if here == HOME else 'menu' if here == MENU else None
             return None
         finally:
             monitors = native.hwnd_window.visible_monitors
