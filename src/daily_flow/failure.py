@@ -569,7 +569,6 @@ KNOWN = tuple((re.compile(pattern, re.S), kind, reason, action) for pattern, kin
     (r'选人页的奖励和「.{1,30}」对不上，没有派出|「.{1,30}」的选人页多了没见过的字，可能要花东西，没有派出', _C, None,
      '打开协助总览，手动处理这处地产'),
     (r'「.{1,30}」没有站满人，没有派出|「.{1,30}」的状态没认出来，没有动', Kind.PARTIAL, None, '打开协助总览，手动处理这处地产'),
-    (r'地产协助时窗口或客户区变化', _S, None, RECONNECT),
     (r'地产协助已关闭，停止派人', _S, None, '确认设置后再启动'),
     # 悬赏
     (r'.{1,30}，本次完成 \d+ 个悬赏', Kind.FINISHED, None, ''),

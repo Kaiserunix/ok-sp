@@ -17,7 +17,7 @@ try:
     from src.daily_flow.failure import note_cause
     from src.daily_flow.frame_gate import FrameGate, read_frame
     from src.daily_flow.journal import ARCHIVE_DIR_NAME, ActionJournal, _ACTION_CHECK
-    from src.daily_flow import estate_runner
+    from src.daily_flow import estate_runner, page_run
     from src.daily_flow.modules import estate, estate_assist as assist, estate_assist_ui as ui, gift_ui
     from src.daily_flow.orchestrator import DailyOrchestrator
     from src.daily_flow.report import DailyReport
@@ -265,7 +265,8 @@ class Fakes(unittest.TestCase):
                 raise signal()
             return game.shoot(run.gate, run.task, run.native, run.guard) if game.shoot else game.picture()
         patches = ExitStack()
-        for owner, names in ((assist, dict(monotonic=lambda: game.now, check_key_runtime=lambda task: None)),
+        for owner, names in ((assist, dict(monotonic=lambda: game.now)),
+                             (page_run, dict(check_key_runtime=lambda task: None)),
                              (assist.EstateAssistRun, dict(frame=frame)), (ui, dict(read=game.read)), (gift_ui, dict(read=game.read))):
             for name, stub in names.items():
                 patches.enter_context(patch.object(owner, name, stub))
