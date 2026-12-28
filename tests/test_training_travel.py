@@ -49,13 +49,13 @@ class TravelTest(TestCase):
         area[:] = tile
         return area
 
-    def read(self, frame, navigable=False, *, target=run.EXERCISE, landing=False):
+    def read(self, frame, navigable=False, *, target=run.EXERCISE, landing=False, leaving=False):
         template_scale._learned.clear()
         image = resolution.normalize_frame(cv2.resize(frame, self.native.size, interpolation=cv2.INTER_CUBIC))
         session = run.open_session(self.task, self.native, self.lease, target=target,
                                    settings=lambda: None, navigable=navigable)
         with patch.object(run, 'read_frame', lambda *a: image):
-            return session.sample(landing=landing)
+            return session.sample(landing=landing, leaving=leaving)
 
     def travel(self):
         self.frame[961:1013, 1420:1838] = 174, 210, 228
@@ -171,6 +171,73 @@ class TravelTest(TestCase):
         self.assertEqual(read(), 'unknown')
         self.plant('start')
         self.assertEqual(read(), 'open_prompt')
+
+    def test_catalog_heading_ocr_fallback_reaches_open_session_sample(self):
+        """页头模板漏检时，open_session().sample() 共用页头补读；保留诊断与地图/HUD 分流。"""
+        self.frame[440:480, 810:905] = 240
+        for name in ('heading', 'book', 'catalog_price', 'go', 'prep_entry'):
+            self.plant(name)
+        self.plant('catalog_active', 392)
+
+        heading_calls, heading_text = [], ['·历练']
+
+        def ocr(frame, **kw):
+            if frame.shape[:2] == (108*3, 224*3):
+                heading_calls.append(frame.shape[:2])
+                return [SimpleNamespace(name=heading_text[0], x=260, y=140, width=120, height=40)]
+            return []
+
+        self.task.ocr = ocr
+        view = self.read(self.frame, navigable=True)
+        self.assertEqual((view.page, view.point, len(heading_calls)), ('list', (872, 458), 0))
+
+        # 抹掉 heading 模板但保持「历练」页签亮底：经 open_session().sample() 及 leaving=True 均可达且只读一次页头 OCR。
+        self.plant('heading')[:] = 200
+        self.frame[225:255, 540:600] = 200
+        view = self.read(self.frame, navigable=True)
+        self.assertEqual((view.page, view.point, len(heading_calls)), ('list', (872, 458), 1))
+        heading_calls.clear()
+        view = self.read(self.frame, navigable=True, leaving=True)
+        self.assertEqual((view.page, view.point, len(heading_calls)), ('list', (872, 458), 1))
+
+        # 页头 OCR 命中但分类/卡片缺失时，保留原失败诊断。
+        saved = self.frame.copy()
+        self.plant('catalog_active', 392)[:] = 44
+        view = self.read(self.frame, navigable=True)
+        self.assertEqual(view.page, 'unknown')
+        self.assertIn('分类', view.detail)
+        self.frame = saved
+
+        # 弹窗、非「历练」文本与暗底均拦截。
+        with_notice = self.frame.copy()
+        self.plant('notice')
+        self.assertEqual(self.read(self.frame, navigable=True).page, 'unknown')
+        self.frame = with_notice
+
+        heading_text[0] = '日常历练'
+        view = self.read(self.frame, navigable=True)
+        self.assertEqual((view.page, view.detail), ('unknown', ''))
+
+        heading_calls.clear()
+        heading_text[0] = '历练'
+        self.frame[225:255, 540:600] = 44
+        self.assertEqual(self.read(self.frame, navigable=True).page, 'unknown')
+        self.assertEqual(heading_calls, [])
+
+        # 地图与大世界 HUD（含行装直达 landing）在页头区高亮时仍按原分流，不触发页头 OCR。
+        self.frame[:] = 44
+        self.frame[225:255, 540:600] = 200
+        self.travel()
+        self.assertEqual(self.read(self.frame, navigable=True).page, 'travel')
+        self.assertEqual(heading_calls, [])
+
+        self.frame[:] = 44
+        self.frame[225:255, 540:600] = 200
+        self.plant('hud_h')
+        self.plant('gate')
+        self.assertEqual(self.read(self.frame, navigable=True).page, 'gate_walk')
+        self.assertEqual(self.read(self.frame, navigable=True, target='督察的管制', landing=True).page, 'gate_walk')
+        self.assertEqual(heading_calls, [])
 
     def test_prompt_needs_both_parts_even_when_the_gate_is_behind_it(self):
         self.plant('hud_h')
