@@ -548,8 +548,9 @@ class WeeklyRunnerFlowTests(_FakeGameCase):
         self.assertIn('模擬异常', result.note)
         self.assertEqual(self.game.state, 'battle')
 
-    def _fight(self, sequence):
+    def _fight(self, sequence, *, lit_skill=True):
         """沿用周本导航，开战后给真实战斗循环送新帧，记录模拟设备的按下和松开。"""
+        import cv2
         import numpy as np
         from tests.test_combat_entries import Sim, combat_clock
 
@@ -566,7 +567,12 @@ class WeeklyRunnerFlowTests(_FakeGameCase):
             sim.advance(moment)
             if isinstance(self.scene, Exception):
                 self.native.check.side_effect = self.scene
-            return np.full((1080, 1920, 3), 220, np.uint8)
+            frame = np.full((1080, 1920, 3), 220, np.uint8)
+            if self.scene == '首领' and lit_skill:
+                # any_skill 从图标的亮色笔画和暗色盘边判断能否出招。
+                cv2.circle(frame, (1805, 882), 36, (40, 40, 40), -1)
+                cv2.circle(frame, (1805, 882), 14, (240, 240, 240), -1)
+            return frame
 
         def hit(frame, features, feature, threshold, *, scale=1.0):
             key = feature.name.removeprefix('sp_auto_combat_')
@@ -575,7 +581,7 @@ class WeeklyRunnerFlowTests(_FakeGameCase):
             if self.scene in ('首领', '计时') and key == 'clock':
                 return 930, 177
             if self.scene == '首领':
-                return {'e_key': (1768, 897), 'shift': (1800, 634), 'e_lit': (1800, 870)}.get(key)
+                return {'e_key': (1768, 897), 'shift': (1800, 634)}.get(key)
 
         def read(task, frame, region):
             if not isinstance(frame, np.ndarray):
@@ -618,6 +624,12 @@ class WeeklyRunnerFlowTests(_FakeGameCase):
         result = self._fight([(0, '首领'), (.04, '首领'), (.5, '首领'), (.55, '结算')])
         self.assertIn('已识别结算', result)
         self.assertEqual([event[1:] for event in self.events], [('down', 'e'), ('up', 'e')])
+
+    def test_weekly_uniform_flash_does_not_trigger_enabled_skill(self):
+        self.task.config.update({runner.combat.ATTACK: False, '技能 E': True})
+        result = self._fight([(0, '首领'), (.04, '首领'), (.5, '首领'), (.55, '结算')], lit_skill=False)
+        self.assertIn('已识别结算', result)
+        self.assertEqual(self.events, [])
 
     def test_clock_keeps_waiting_without_input_then_waits_twelve_seconds(self):
         result = self._fight([(0, '首领'), (.04, '首领'), (.08, '计时'), (15, '计时'),
