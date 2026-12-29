@@ -244,6 +244,7 @@ class HotelFlowTests(unittest.TestCase):
                          hotel.hotel_special.SHOP_PAGE if f[0]=='shop' else
                          '非免费，停止' if f[0]=='paid' else
                          hotel.hotel_special.MODALS['住宿激励'] if f[0]=='popup' else
+                         hotel.hotel_special.TUTORIAL_STOP if f[0]=='hotel_tutorial' else
                          hotel.hotel_special.SOUVENIR_STOP if f[0].startswith('souvenir') else None),
             patch.object(hotel.hotel_special, 'free_souvenir', side_effect=lambda f,*a,**kw:
                          {'souvenir':('选择纪念品',(516,580)), 'souvenir_ok':('确认纪念品',(1638,989))}.get(f[0])),
@@ -2719,3 +2720,50 @@ class HotelFlowTests(unittest.TestCase):
             card_names=lambda f, t, k: ('星辉微光', '霜刃契约', '极光之镜') if f[0] == 'lc2' else ('未知新卡甲', '未知新卡乙', '未知新卡丙'),
         )
         self.assertEqual(actions, ['f', '2'])
+
+    def test_first_run_tutorial_stops_immediately_after_checkin_and_on_cards(self):
+        """登记入住后弹出旅馆教学框、直接停在教学框上，或选卡页出现首次聚光引导时，两帧确认后立即停手且不发送后续按键。"""
+        # 1. 登记入住后仅提供 2 帧教学框：第 2 帧立即停手，不再空等 70s 报「已点击登记入住，未核实房间进度」
+        stop_msg, actions = self.simulate(
+            [scene('register')] * 10 + [scene('hotel_tutorial')] * 2,
+            count=1,
+        )
+        self.assertEqual(stop_msg, hotel.hotel_special.TUTORIAL_STOP)
+        self.assertEqual(actions, ['hotel_登记入住难度I'])
+        self.assertEqual(len(self.taken), 12)
+        self.assertLess(self.taken[-1], 5)
+
+        # 2. 直接在教学框上启动（尚未登记、尚无房号）：因属于 HOTEL_PAGES，同样 2 帧立即停手
+        stop_msg, actions = self.simulate([scene('hotel_tutorial')] * 2, count=1)
+        self.assertEqual(stop_msg, hotel.hotel_special.TUTORIAL_STOP)
+        self.assertEqual(actions, [])
+        self.assertEqual(len(self.taken), 2)
+
+        # 3. 催化剂选卡页被首次聚光引导遮挡时，仅 2 帧即停手且不按 1/2/3 选卡
+        with (patch.object(hotel.hotel_cards, 'picking', side_effect=lambda f, t: '催化剂' if f[0] == 'c' else None),
+              patch.object(hotel.hotel_special, 'tutorial_stop',
+                           side_effect=lambda f, t, **kw: hotel.hotel_special.TUTORIAL_STOP if f[0] == 'c' else None)):
+            stop_msg, actions = self.simulate([scene('start', (1, 8), 'I')] * 5 + [scene('c')] * 2, count=1)
+        self.assertEqual(stop_msg, hotel.hotel_special.TUTORIAL_STOP)
+        self.assertEqual(actions, ['f'])
+        self.assertEqual(len(self.taken), 7)
+
+        # 4. 选卡页同帧同时命中聚光引导与消费/终止高危弹窗时，高危弹窗优先级严格高于教学引导
+        for modal_key in ('住宿激励', '客房寻珍'):
+            expected = hotel.hotel_special.MODALS[modal_key]
+            with self.subTest(modal=modal_key):
+                real_run = hotel.run_hotel
+
+                def run_with_modal(*a, exp=expected, **kw):
+                    with patch.object(hotel.hotel_special, 'stop_reason',
+                                      side_effect=lambda f, t: exp if f[0] == 'c' else None):
+                        return real_run(*a, **kw)
+
+                with (patch.object(hotel.hotel_cards, 'picking', side_effect=lambda f, t: '催化剂' if f[0] == 'c' else None),
+                      patch.object(hotel.hotel_special, 'tutorial_stop',
+                                   side_effect=lambda f, t, **kw: hotel.hotel_special.TUTORIAL_STOP if f[0] == 'c' else None),
+                      patch.object(hotel, 'run_hotel', side_effect=run_with_modal)):
+                    stop_msg, actions = self.simulate([scene('start', (1, 8), 'I')] * 5 + [scene('c')] * 2, count=1)
+                self.assertEqual(stop_msg, expected)
+                self.assertEqual(actions, ['f'])
+                self.assertEqual(len(self.taken), 7)

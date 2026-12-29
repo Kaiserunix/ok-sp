@@ -997,6 +997,11 @@ def run_hotel(task, native, lease, journal, receipt=None):
 
     def stop_reason(frame, raw, tier, cards=None):
         if cards:
+            if tutorial := hotel_special.tutorial_stop(frame, task, cards=True):
+                modal = hotel_special.stop_reason(frame, task)
+                if modal == hotel_special.MODALS['住宿激励'] and claim_pending():
+                    modal = None
+                return modal if modal in hotel_special.MODALS.values() else tutorial
             return hotel_special.SOUVENIR_STOP if cards == '纪念品' else None
         if raw is not None and expected is not None and tier not in (None, expected):
             # 同房已核实 IV 时，贴门或背景图标干扰下 OCR 易漏掉细竖线 I 把 IV 误读成 V。
