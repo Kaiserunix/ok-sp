@@ -37,7 +37,6 @@ EXEMPT = {
     ('src/daily_flow/modules/harvest_walk.py', 'run_route_action'): 'Walker.go 先拒绝子会话',
     ('src/daily_flow/modules/material_walk.py', 'run_route_action'): 'walk 先拒绝子会话',
     ('src/daily_flow/page_run.py', '_check_binding'): '只在等窗口恢复时用；子会话失焦直接停止，不会等',
-    ('src/gacha/importer.py', '_check_binding'): '同上',
     ('src/daily_flow/modules/combat.py', '_wait_keys_clear'):
         '只有自动轴按着普攻再按别的键时才用；自动轴属于实时辅助，在子会话里不接手，走不到。以后要让它接手，先补上这里',
 }
