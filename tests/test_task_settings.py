@@ -53,16 +53,17 @@ def make(name):
     from src.tasks.DailyUnifiedTask import DailyUnifiedTask
     from src.tasks.HotelTask import HotelTask
     from src.tasks.GatherTask import GatherTask
+    from src.tasks.HerdTask import HerdTask
     from src.tasks.StreetHuntTask import StreetHuntTask
     from src.tasks.TrainingTask import TrainingTask
     cls = {'DailyUnifiedTask': DailyUnifiedTask, 'CombatTask': CombatTask, 'TrainingTask': TrainingTask,
            'CoffeeTask': CoffeeTask, 'VineTask': VineTask, 'HotelTask': HotelTask, 'BountyTask': BountyTask,
-           'StreetHuntTask': StreetHuntTask, 'GatherTask': GatherTask}[name]
+           'StreetHuntTask': StreetHuntTask, 'GatherTask': GatherTask, 'HerdTask': HerdTask}[name]
     return cls(executor=SimpleNamespace(scene=None), app=None)
 
 
 ORDER = ('DailyUnifiedTask', 'CombatTask', 'TrainingTask', 'CoffeeTask', 'VineTask', 'HotelTask', 'BountyTask',
-         'StreetHuntTask', 'GatherTask')
+         'StreetHuntTask', 'GatherTask', 'HerdTask')
 
 
 def first_screen():
@@ -75,7 +76,8 @@ def first_screen():
         'CoffeeTask': ['领取次数', '通关后进入下一关'],
         'VineTask': ['领取次数', '两倍速出牌'],
         'HotelTask': [hotel.LEVEL, hotel.MODE, '旅馆自动选人', '主 C', '旅馆选牌策略'],
-        'GatherTask': ['起点巡逻点', '录一条新路线', '采集路线', '轮数', MAP_LOCK],
+        'GatherTask': ['操作方式'],
+        'HerdTask': ['刷哪种材料', '打几处就停', '录一条去聚集区的路', '总超时（秒）', MAP_LOCK],
         'BountyTask': [bounty.LIMIT, bounty.WAIT, bounty.SKIP, MAP_LOCK],
         'StreetHuntTask': [street_hunt.LIMIT, street_hunt.CLAIMS, street_hunt.WHERE, MAP_LOCK],
     }
@@ -88,7 +90,7 @@ class LayoutTests(unittest.TestCase):
         for name in ORDER:
             with self.subTest(task=name):
                 task = make(name)
-                keys = [k for k in task.default_config if not k.startswith('_')]
+                keys = [k for k in task.default_config if not k.startswith('_') and not task.config_type.get(k,{}).get("hidden")]
                 common = expected[name]
                 self.assertEqual(keys[:len(common)+1], [*common, ADVANCED])
                 self.assertIs(task.default_config[ADVANCED], False)
@@ -149,7 +151,7 @@ class LayoutTests(unittest.TestCase):
             self.assertNotIn('最高已解锁）', task.name)
         self.assertEqual([texts[n].name for n in ORDER],
                          ['一键日常', '自动战斗', '自动历练', '咖啡工坊', '红藤秘弈', '希尔伯特旅馆（实验）', '自动悬赏',
-                          '自动刷狼人（实验）', '自动采集（实验）'])
+                          '自动刷狼人（实验）', '自动采集（实验）', '自动刷怪物材料（实验）'])
         coffee, vine = texts['CoffeeTask'], texts['VineTask']
         self.assertEqual(coffee.config_description['领取次数'], '0 不领奖，每次领取按关卡消耗 4～20 点行程。')
         self.assertEqual(vine.config_description['领取次数'], '按份数计，0 不领奖，每份消耗 5 点行程。')
@@ -294,6 +296,25 @@ class SavedConfigTests(unittest.TestCase):
         plan = tr.estimate(dict(config, **{AUTO: True}), daily=True)
         return plan.max_runs, plan.max_energy
 
+    def test_gather_upgrade_preserves_patrol_and_explicit_modes(self):
+        from src.tasks import GatherTask as g
+        name = 'GatherTask'
+        self.assertEqual(self.load(name).config[g.MODE], g.AUTO)  # 新装
+        old = {g.gather.ROADS:['原巡逻路线'], g.gather.ROUNDS:3, g.gather.RECORD:False}
+        self.write(name, old)
+        with patch('src.daily_flow.modules.harvest_materials.require_catalog', side_effect=ValueError('无地图')):
+            task = self.load(name)
+            with patch.object(g.CombatTask, 'run') as patrol:
+                task.run()
+            patrol.assert_called_once_with()
+        disk = json.loads(self.path(name).read_text(encoding='utf-8'))
+        self.assertEqual(disk[g.MODE], g.PATROL)
+        self.assertEqual({key:disk[key] for key in old}, old)
+        self.assertEqual(self.load(name).config[g.MODE], g.PATROL)
+        for explicit in (g.AUTO, g.JSON_MODE):
+            self.write(name, {**old, g.MODE:explicit})
+            self.assertEqual(self.load(name).config[g.MODE], explicit)
+
     def test_hotel_support_defaults_and_saved_choices(self):
         self.write('HotelTask', {combat.ATTACK: False, hotel_fight.DODGE: False})
         task = self.load('HotelTask')
@@ -412,7 +433,7 @@ class SavedConfigTests(unittest.TestCase):
         for name in ORDER:
             with self.subTest(task=name):
                 task = self.load(name)
-                if name not in ('StreetHuntTask', 'BountyTask', 'GatherTask'):
+                if name not in ('StreetHuntTask', 'BountyTask', 'GatherTask', 'HerdTask'):
                     self.assertNotIn(MAP_LOCK, task.default_config)
                     continue
                 self.assertIs(task.config.get(MAP_LOCK), False)
@@ -697,6 +718,9 @@ class OffscreenFormTests(unittest.TestCase):
         os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
         from PySide6.QtWidgets import QApplication
         cls.app = QApplication.instance() or QApplication([])
+        from src.look import style
+        style.fill()
+        cls.addClassCleanup(style.restore)
         cls.installed = bool(task_settings and task_settings.install())
 
     def setUp(self):
@@ -840,9 +864,9 @@ class OffscreenFormTests(unittest.TestCase):
             self.assertEqual(task.config['旅馆难度'], options[index])
 
     def test_minimap_switch_and_tip_are_visible_before_expanding(self):
-        for name in ('StreetHuntTask', 'BountyTask', 'GatherTask'):
+        for name in ('StreetHuntTask', 'BountyTask', 'GatherTask', 'HerdTask'):
             with self.subTest(task=name):
-                task, form = self.form(name)
+                task, form = self.form(name, {'操作方式':'巡逻点路线'} if name=='GatherTask' else None)
                 self.assertIn(MAP_LOCK, self.visible(form))
                 row = form.config_widget_by_key[MAP_LOCK]
                 self.assertFalse(row.switch_button.isChecked())
