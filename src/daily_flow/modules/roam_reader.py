@@ -6,6 +6,17 @@ from src.daily_flow.modules.pc_page import _red, page
 from src.daily_flow.modules import roam_paging
 
 
+def _footprint_bands(red):
+    """首屏与补满列表共用足迹图标的位置和峰值反差。"""
+    import numpy as np
+
+    contrast = red[:, 1240:1290].max(1) - red[:, 1200:1230].mean(1)
+    lines = np.flatnonzero(contrast[287:862] > 32) + 287
+    for band in np.split(lines, np.flatnonzero(np.diff(lines) > 5) + 1):
+        if 50 <= len(band) <= 64:
+            yield int((band[0] + band[-1]) // 2), contrast[band].max()
+
+
 def _tick(frame, y):
     # 灰勾的两笔都应比上方的底色亮。只在满进度且足迹图标变暗时检查。
     if not 63 <= y <= 1036:
@@ -19,14 +30,17 @@ def _tick(frame, y):
 
 def _tick_marks(frame, rows, claimed_ys=()):
     marks = []
+    dim_icons = None
     for row in sorted((w for w in rows if w.x < .56 and w.text.startswith('进度')), key=lambda w: w.y):
         y = round(row.y*1080) - 42
         if not 342 <= y <= 780 or any(abs(y - cy) <= 24 for cy in claimed_ys):
             continue
         if frame[y-13:y+14, 1488:1503, :3].mean() >= 163 or not _tick(frame, y):
             continue
-        red = frame[y-30:y+30, :, 2].astype('float32')
-        if (red[:, 1240:1290].max(1) - red[:, 1200:1230].mean(1)).max() >= 125:
+        # 纵向渐变也能通过灰勾亮度比较。还要在同一行找到轮廓完整、已经变暗的足迹图标。
+        if dim_icons is None:
+            dim_icons = [cy for cy, peak in _footprint_bands(frame[:, :, 2]) if peak < 125]
+        if not any(abs(y-cy) <= 24 for cy in dim_icons):
             continue
         band = [w for w in rows if abs(w.y-y/1080) < .072]
         mark = Word('sp_claimed', 1542/1920, y/1080)

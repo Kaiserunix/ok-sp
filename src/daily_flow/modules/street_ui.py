@@ -85,6 +85,15 @@ def ready(frame, task, shown):
     return lit(frame, MAP_WORD) and '探索度' in ''.join(text for text, _ in read(frame, task, TITLE_AREA))
 
 
+def affairs_ready(frame, task):
+    """万能事务没有地图的「探索度」，直接核对页名中间的字有没有被压暗。"""
+    point = find(frame, task, TITLE_AREA, AFFAIRS)
+    if not point:
+        return False
+    x, y = point
+    return lit(frame, (x-20, y-10, x+20, y+10))
+
+
 def onward(frame, task, here):
     """这一页上去下一页要点的位置。"""
     name, area, up = WAY[here]

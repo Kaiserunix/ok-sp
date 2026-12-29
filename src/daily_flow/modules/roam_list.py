@@ -4,7 +4,7 @@ from unicodedata import normalize
 
 from src.daily import DONE, TODO, Item
 from src.daily_flow.modules.roam_paging import MAX_SCROLLS, SCROLL_POINT
-from src.daily_flow.modules.roam_reader import _footprint_total, _tick
+from src.daily_flow.modules.roam_reader import _footprint_bands, _footprint_total, _tick
 from src.daily_flow.window_retry import INTERRUPTIONS, hard_stop
 
 # 1080p 每格 18.4 像素，行距 168。每次留出重叠行，最多等 0.9 秒就能停稳。
@@ -17,13 +17,8 @@ def read_rows(frame, ocr):
     import numpy as np
 
     red = frame[:, :, 2].astype('float32')
-    contrast = red[:, 1240:1290].max(1) - red[:, 1200:1230].mean(1)
-    lines = np.flatnonzero(contrast[287:862] > 32) + 287
     rows = []
-    for band in np.split(lines, np.flatnonzero(np.diff(lines) > 5) + 1):
-        if not 50 <= len(band) <= 64:
-            continue
-        y = int((band[0] + band[-1]) // 2)
+    for y, peak in _footprint_bands(red):
         if not 335 <= y <= 802:
             continue
 
@@ -49,7 +44,7 @@ def read_rows(frame, ocr):
         n, goal = map(int, ratio.groups())
         if n > goal:
             continue
-        if n == goal and button in ('', DONE) and contrast[band].max() < 125 and _tick(frame, y):
+        if n == goal and button in ('', DONE) and peak < 125 and _tick(frame, y):
             state, button = DONE, DONE
         elif n < goal and button in ('前往', '进行中'):
             state = TODO

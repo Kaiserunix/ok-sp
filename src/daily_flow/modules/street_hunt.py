@@ -1002,7 +1002,15 @@ class HuntRun(BountyRun):
             if (here := self.where()) == street_ui.CITY:
                 return
             if here in (street_ui.AFFAIRS, street_ui.MAP):
-                self.act(lambda: self.native.send_reward_esc(self.guard), lambda frame: self.place(frame) == here,
+                def visible(frame):
+                    if self.place(frame) != here:
+                        return False
+                    if here == street_ui.AFFAIRS:
+                        return street_ui.affairs_ready(frame, self.task)
+                    return street_ui.ready(frame, self.task, street_ui.spot(frame, self.task))
+
+                self.wait(visible, 1, '没有打开高危人员地图')
+                self.act(lambda: self.native.send_reward_esc(self.guard), visible,
                          lambda frame: self.place(frame) not in (None, here), '没有打开高危人员地图')
             else:
                 self.onward(here)

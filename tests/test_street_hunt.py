@@ -89,6 +89,12 @@ class ReadingTests(unittest.TestCase):
         self.words = []
         self.assertIsNone(street_ui.onward(self.frame, self.task, MENU))
 
+    def test_affairs_title_can_be_read_even_when_dimmed(self):
+        for light, ready in ((212, True), (106, False)):
+            self.frame[50:70, 360:400] = light
+            self.assertEqual(self.page(('城中动向', 180, 60), ('万能事务', 380, 60)), street_ui.AFFAIRS)
+            self.assertEqual(street_ui.affairs_ready(self.frame, self.task), ready)
+
     def test_the_map_must_be_seen_before_it_is_touched(self):
         spot, area, percent = SPOTS[0], ('福荣区', 162, 50), ('探索度30.25%', 216, 90)
         panel = [('凶戾狼人', 1480, 61), ('爵区白日大道福荣区', 1504, 134)]
@@ -682,6 +688,7 @@ class Street:
             (hunt.fight_icon, dict(visible=lambda frame: frame.page == 'fight')),
             (street_ui, dict(page=lambda frame, task: pages.get(frame.page), onward=lambda frame, task, here: (1000, 500),
                              ready=lambda frame, task, shown: frame.page == 'map' and self.panel == shown and self.now >= self.hazy,
+                             affairs_ready=lambda frame, task: frame.page == 'affairs' and self.now >= self.hazy,
                              balance=lambda frame, task, area=None: Balance(self.trips, self.cap) if frame.page == ('offer' if area else 'city') else None,
                              spot=lambda frame, task: self.panel if frame.page == 'map' else None,
                              tracked=lambda frame, task: self.panel == self.tracked if frame.page == 'map' and self.panel else None,
@@ -1618,6 +1625,22 @@ class FlowTests(Records):
         with stage(street) as native, self.assertRaisesRegex(RuntimeError, '高危人员地图上没有选中的巡逻点'):
             self.hunter(street, native).open_map()
         self.assertEqual(street.log, ['esc'])
+
+    def test_open_city_requires_a_lit_page_before_first_escape_and_retry(self):
+        for start in ('map', 'affairs'):
+            for after_first in (False, True):
+                with self.subTest(page=start, after_first=after_first):
+                    street = Street(page=start)
+                    if after_first:
+                        def obscure(guard):
+                            street.log.append('esc')
+                            street.hazy = 999.
+                        street.esc = obscure
+                    else:
+                        street.hazy = 999.
+                    with stage(street) as native, self.assertRaisesRegex(RuntimeError, '没有打开高危人员地图'):
+                        self.hunter(street, native).open_city()
+                    self.assertEqual(street.log, ['esc'] if after_first else [])
 
     def test_a_fight_that_is_not_over_goes_on(self):
         street = Street(wolf(SPOTS[0]))

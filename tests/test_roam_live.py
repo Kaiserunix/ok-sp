@@ -85,7 +85,7 @@ class RoamClaimTest(unittest.TestCase):
         from src.daily_flow.modules import roam_list, roam_reader
         self.assertIs(roam_list._tick, roam_reader._tick)
 
-        def tick_frame(y, *, bright_btn=False, icon_red=0):
+        def tick_frame(y, *, bright_btn=False, icon_red=90):
             frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
             for x, dy in ((1480, 20), (1510, 40), (1570, 0), (1600, -30)):
                 frame[y+dy-3:y+dy+4, x-3:x+4] = 60
@@ -98,21 +98,40 @@ class RoamClaimTest(unittest.TestCase):
         no_hit = lambda *a, **kw: None
         claimed_rows = line('登录游戏', '1/1', 20, 364)
         self.assertEqual(_claims(tick_frame(364), claimed_rows, no_hit), [])
-        self.assertEqual(_claims(tick_frame(364, icon_red=90), claimed_rows, no_hit), [])
+        self.assertIsNone(_claims(tick_frame(364, icon_red=0), claimed_rows, no_hit))
+        for center, height, expected in ((364, 49, None), (364, 64, []), (364, 65, None), (533, 59, None)):
+            frame = tick_frame(364, icon_red=0)
+            top = center-height//2
+            frame[top:top+height, 1250, 2] = 90
+            self.assertEqual(_claims(frame, claimed_rows, no_hit), expected, (center, height))
         # 按钮区域仍亮着、足迹图标仍亮着（未领取）或存在其他可领模板命中，不能当作已领。
         self.assertIsNone(_claims(tick_frame(364, bright_btn=True), claimed_rows, no_hit))
         self.assertIsNone(_claims(tick_frame(364, icon_red=255), claimed_rows, no_hit))
         self.assertIsNone(_claims(tick_frame(364), claimed_rows, self.hit))
-        # 垂直亮度渐变会让 _tick 在任意 y 为真，必须靠满进度、无冲突按钮和有效名称/加分挡住。
+        # 垂直亮度渐变会让 _tick 为真，缺少足迹图标时不能推断已领取。
         gradient = np.broadcast_to(np.clip(np.arange(1080, dtype=np.float32) * .25, 0, 255).astype(np.uint8)[:, None, None],
                                    (1080, 1920, 3)).copy()
-        for bad in (line('登录游戏', '0/1', 20, 364),
+        for bad in (claimed_rows, line('登录游戏', '0/1', 20, 364),
                     line('登录游戏', '1/1', 20, 364, '前往'),
                     line('登录游戏', '1/1', 20, 364, '领取'),
                     line('登录游戏', '1/1', 0, 364),
                     line('登录游戏', '1/1', 20, 364)[1:],
                     line('登录游戏', '1/1', 20, 310)):
             self.assertIsNone(_claims(gradient, bad, no_hit), bad)
+
+    def test_full_progress_on_gradient_cannot_confirm_a_claim_at_100(self):
+        import numpy as np
+        from src.daily import TIERS, _list_tasks
+        from src.daily_flow.modules.roam_reader import _tick_marks
+
+        grey = np.clip(np.arange(1080)*.25, 0, 255).astype(np.uint8)
+        frame = np.broadcast_to(grey[:, None, None], (1080, 1920, 3))
+        words = line('登录游戏', '1/1', 20, 364)
+        marks = _tick_marks(frame, words)
+        before = page(ROAM, payload=(100, (('登录游戏', 20),), (), TIERS, ()))
+        after = page(ROAM, payload=(100, (), (), TIERS, tuple(_list_tasks(words, marks))))
+        self.assertFalse(RoamModule.verified(before, after))
+        self.assertEqual(marks, [])
 
     def test_read_roam_isolates_single_unreached_locked_box_and_keeps_redlines(self):
         import numpy as np
@@ -127,6 +146,7 @@ class RoamClaimTest(unittest.TestCase):
             if claim_y is not None:
                 frame[claim_y-13:claim_y+14, 1488:1503, :3] = 200
             if grey_tick_y is not None:
+                frame[grey_tick_y-29:grey_tick_y+30, 1250, 2] = 90
                 for x, dy in ((1480, 20), (1510, 40), (1570, 0), (1600, -30)):
                     frame[grey_tick_y+dy-3:grey_tick_y+dy+4, x-3:x+4, :3] = 60
             for level, y in tier_y.items():
