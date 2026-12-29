@@ -17,7 +17,7 @@ from src.daily_flow.modules.vine_recog import (
 )
 from src.daily_flow.modules.vine_prompt import BLANK, CLUE, GOAL, PROMPT_POINT, START, lettering_confirmed
 from src.daily_flow.modules.vine_roles import (
-    ROLES, assess_carousel, chapter_from_carousel, chapter_from_stage, carousel_progress, role_from_rules,
+    ROLES, assess_carousel, chapter_from_carousel, chapter_from_stage, carousel_progress, is_locked_hint, role_from_rules,
 )
 from src.daily_flow.modules.vine_shop_goods import shop_page
 from src.daily_flow.modules.vine_speed import TableSpeed
@@ -282,6 +282,12 @@ def _result(frame, task, hit, *, repeat=False, skipped=False, old_loss=False):
             # 点左按钮内部偏右的空白，避免光标在落位复核时盖住按钮文字。
             if action == 'skip_exit' and skip_to_next(task) and not skipped:
                 return {'page': 'exit_win', 'label': '跳过并退出，前往下一关', 'click': (735, 989)}
+            if action == 'skip_exit' and repeat and not skipped and not paid_exit:
+                # 三按钮预览页只认中间的「重新挑战」，右侧仍是付费领奖。
+                again = hit('again', 848, 948, 1090, 1025, threshold=.84)
+                if not again or not (900 <= again[0] <= 1020 and 955 <= again[1] <= 1020):
+                    return {'page': 'transition'}
+                return {'page': 'result', 'won': True, 'again': again, 'next': None, 'last': True, 'repeat': True}
             if action == 'skip' and not paid_exit and not skipped:
                 return {'page':'skip_reward', 'label':'跳过行程奖励', 'click':(799,989),
                         **({'repeat': True} if repeat else {}),
@@ -914,6 +920,11 @@ class Player:
             if role is not None:
                 status_primary = _text(frame, task, (1500, 972, 1840, 1016))
                 status_text = status_primary or _text(frame, task, (1627, 976, 1760, 1010))
+                if not status_text and not (btn_ok and bright):
+                    # 锁定条件可能显示在按钮内。此处读数不能用来确认进度或续局。
+                    locked_text = _text(frame, task, (1490, 910, 1850, 985))
+                    if is_locked_hint(locked_text):
+                        status_text = locked_text
                 # 仅在无 OCR 离线模板单测中保留红蔷薇既有兼容入口；实机与全部 6 角色统一评估。
                 if role == 1 and rose_hit and not status_text and not callable(getattr(task, 'ocr', None)):
                     if btn_ok and bright:
