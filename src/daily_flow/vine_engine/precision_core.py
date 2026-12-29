@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import blake2b
 from itertools import combinations
+from operator import itemgetter
 
 from . import advise
 
@@ -161,14 +162,17 @@ def stable_seed(*parts) -> int:
 
 def parse_round(cur_round) -> tuple[int | None, int | None, int]:
     """Return (round_no, total_rounds, rounds_left). left=0 when unknown or final."""
-    if not cur_round:
+    if not isinstance(cur_round, str) or '/' not in cur_round:
         return None, None, 0
-    try:
-        r, total = map(int, str(cur_round).split('/'))
-        if 1 <= r <= total:
-            return r, total, total - r
-    except (ValueError, TypeError):
-        pass
+    parts = cur_round.strip().split('/')
+    if len(parts) != 2 or not (
+        parts[0].isascii() and parts[0].isdigit()
+        and parts[1].isascii() and parts[1].isdigit()
+    ):
+        return None, None, 0
+    r, total = int(parts[0]), int(parts[1])
+    if 1 <= r <= total:
+        return r, total, total - r
     return None, None, 0
 
 
@@ -351,7 +355,7 @@ class CompiledScorer:
         'alliance', 'radiate', 'jump', 'has_last_stand', 'has_thrift',
         'has_qiongtu', 'has_kuxiu', 'owned_names', 'active_grows', 'grow_slot_idx',
         'base_blue', 'base_red', 'card_ops', 'post_ops', 'knower_count',
-        'total_levels', 'has_unused_knower', 'has_erjin', 'has_pair_knower',
+        'total_levels', 'has_unused_knower', 'has_erjin', 'has_pair_knower', '_growth_weights',
         'has_five_knower', 'has_flush_knower', 'has_straight_knower',
         'has_face_knower', 'has_kq_knower', 'has_odd_knower', 'has_even_knower',
         'suit_bonus_suits', '_score_cache', '_base_cache', 'proposal_key', 'proposal_cache', 'suits', 'joy', 'flush_value',
@@ -374,6 +378,7 @@ class CompiledScorer:
 
         # Active 4D growth dimensions
         self.active_grows = tuple(i for i, n in enumerate(GROW_NAMES) if n in self.owned_names)
+        self._growth_weights = None if self.active_grows else ()
         self.grow_slot_idx = {GROW_NAMES[d]: pos for pos, d in enumerate(self.active_grows)}
 
         # Hand type flags for candidate/proposal pruning
@@ -450,9 +455,13 @@ class CompiledScorer:
         self._base_cache = {} if (self.active_grows or self.has_last_stand or self.has_thrift
                                   or self.has_qiongtu) else None
         # Representative non-straight flush for rollout draw valuation only.
-        self.flush_value = tuple(
-            self.eval_codes((48, 32, 20, 12, 4), False, d)[0] for d in range(5)
-        ) if self.has_flush_knower else ()
+        self.flush_value = ()
+        if self.has_flush_knower:
+            flush = (48, 32, 20, 12, 4)
+            if not self.has_thrift and not self.has_qiongtu:
+                self.flush_value = (self.eval_codes(flush, False, 0)[0],) * 5
+            else:
+                self.flush_value = tuple(self.eval_codes(flush, False, d)[0] for d in range(5))
 
     def effective_disc(self, disc: int) -> int:
         if self.has_thrift:
@@ -488,7 +497,7 @@ class CompiledScorer:
         # different growth vector / discard count only changes post-card ops.
         base = self._base_cache.get(codes) if self._base_cache is not None else None
         if base is None:
-            ht, used, distinct, five = self.classify_and_used(codes)
+            ht, used, distinct, five = _classify(codes, self.radiate, self.alliance, self.jump)
             if five:
                 return -1, -1, (), ()
             blue = self.base_blue[ht]
@@ -500,7 +509,8 @@ class CompiledScorer:
             if self.active_grows:
                 unused = len(codes) - len(used)
                 gains = (int(ht in PAIR_TYPES), int(len(used) == 5), unused, int(unused == 2))
-                gain = tuple(gains[d] for d in self.active_grows)
+                gain = ((gains[self.active_grows[0]],) if len(self.active_grows) == 1
+                        else tuple(gains[d] for d in self.active_grows))
             else:
                 gain = ()
             if self._base_cache is not None and len(self._base_cache) < 16384:
@@ -654,11 +664,10 @@ class CompiledScorer:
 
     def slot_growth_weights(self) -> tuple[float, ...]:
         """Multiplier downstream of each active growth knower slot (accounts for 亲与爱/顺与从/最后一战/mult/joy)."""
-        if not self.active_grows:
-            return ()
+        if self._growth_weights is not None:
+            return self._growth_weights
         weights = []
         for d in self.active_grows:
-            name = GROW_NAMES[d]
             total_w = 0.0
             for idx, (op, kb, kr, km, kj, gpos, gdim) in enumerate(self.post_ops):
                 if gdim != d:
@@ -675,7 +684,8 @@ class CompiledScorer:
                         mult *= 1.25  # last play weight
                 total_w += mult
             weights.append(total_w * GROW_STEP[d])
-        return tuple(weights)
+        self._growth_weights = tuple(weights)
+        return self._growth_weights
 
     def weighted_growth(self, gain: tuple[int, ...], weights: tuple[float, ...]) -> float:
         if not gain:
@@ -744,19 +754,26 @@ class RootMove:
     gain: tuple[int, ...]
 
 
-def solve_root_moves(hand_codes: tuple[int, ...], scorer: CompiledScorer, last_play: bool, disc: int) -> list[RootMove]:
-    """Single root-level enumeration of all legal 1..5 card subsets using CompiledScorer."""
+@lru_cache(maxsize=64)
+def _selection_table(n, k):
+    """Immutable position masks and selectors, independent of the physical deck."""
+    return tuple((sum(1 << i for i in ix), ix, itemgetter(*ix)) for ix in combinations(range(n), k))
+
+
+def solve_root_moves(hand_codes: tuple[int, ...], scorer: CompiledScorer, last_play: bool, disc: int,
+                     *, stop_at_win: int | None = None) -> list[RootMove]:
+    """Enumerate all plays, optionally stopping after the first winning size."""
     n = len(hand_codes)
     moves = []
     for k in range(1, min(5, n) + 1):
-        for comb in combinations(range(n), k):
-            codes = tuple(hand_codes[i] for i in comb)
+        won = False
+        for mask, comb, select in _selection_table(n, k):
+            codes = select(hand_codes) if k > 1 else (hand_codes[comb[0]],)
             pts, ht, used, gain = scorer.eval_codes(codes, last_play, disc)
             if pts < 0:
                 continue  # five_alike
-            mask = 0
-            for i in comb:
-                mask |= 1 << i
+            if stop_at_win is not None and pts >= stop_at_win:
+                won = True
             # Compute exact entity used_mask
             if len(used) == k:
                 um = mask
@@ -771,6 +788,8 @@ def solve_root_moves(hand_codes: tuple[int, ...], scorer: CompiledScorer, last_p
                         if j == len(used):
                             break
             moves.append(RootMove(mask, k, codes, pts, ht, used, um, k - len(used), gain))
+        if won:
+            break
     moves.sort(key=lambda m: (-m.score, m.size, m.mask))
     return moves
 
