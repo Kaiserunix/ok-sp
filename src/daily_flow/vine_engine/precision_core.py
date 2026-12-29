@@ -1,6 +1,7 @@
 """Core state encoding, zero-diff fast scorer, 4D growth model, and role rules for 精算最优."""
 from collections import Counter
 from dataclasses import dataclass
+from functools import lru_cache
 from hashlib import blake2b
 from itertools import combinations
 
@@ -42,7 +43,7 @@ CARD_KQ = tuple((i // 4) in (10, 11) for i in range(52))        # Q, K
 CARD_EVEN = tuple((i // 4) in (0, 2, 4, 6, 8) for i in range(52))  # 2,4,6,8,T
 CARD_ODD = tuple((i // 4) in (1, 3, 5, 7, 12) for i in range(52))  # 3,5,7,9,A
 # Canonical hand sort key: rank descending (-rank), suit ascending (M,R,S,F)
-CARD_ORDER_KEY = tuple((-(i // 4), i % 4) for i in range(52))
+CARD_ORDER_KEY = tuple((12 - i // 4) * 4 + i % 4 for i in range(52))
 
 
 def _build_straight_masks(step):
@@ -133,8 +134,8 @@ class EconomyRules:
 
 
 def economy_for_role(role) -> EconomyRules:
-    if role == 4:  # 边沁: no interest; baseline treats leftover plays as 0 extra coin
-        return EconomyRules(0, 0, False, 0)
+    if role == 4:  # 边沁: no interest, earns clues from remaining plays and discards
+        return EconomyRules(1, 1, False, 0)
     return EconomyRules(1, 0, True, 5)
 
 
@@ -217,6 +218,132 @@ def build_pool(visible_codes: tuple[int, ...], st: dict, masked_count: int = 0) 
     return PoolInfo(pool_tuple, available, consistent)
 
 
+@lru_cache(maxsize=128)
+def card_tables(profile):
+    """Immutable per-card operations and multiplier priority, independent of slot growth."""
+    per_card_effects, odd_top, even_top, encore, all_face, joy_set = profile
+    card_ops = []
+    for code in range(52):
+        v = CARD_VAL[code]
+        face = all_face or CARD_FACE[code]
+        even = CARD_EVEN[code]
+        odd = CARD_ODD[code]
+        kq = CARD_KQ[code]
+        suit = CARD_SUIT[code]
+        in_joy = code in joy_set
+        triggers = 1 + int(odd_top and odd) + int(even_top and even) + int(encore and face)
+        # Single-trigger exact affine: blue += db1, red = red * m1 + ar1
+        db1 = v
+        m1 = 1.0
+        ar1 = 0.0
+        has_mul = False
+        for eff in per_card_effects:
+            if eff == '储君之冠':
+                db1 += 3
+                ar1 += 2.0
+            elif eff == '偶合之冠' and even:
+                ar1 += 4.0
+            elif eff == '奇巧之冠' and odd:
+                db1 += 31
+            elif eff == '首秀' and face:
+                ar1 += 6.0
+            elif eff == '上流阶层' and face:
+                db1 += 30
+            elif eff == '加冕' and kq:
+                m1 *= 2.0
+                ar1 *= 2.0
+                has_mul = True
+            elif eff in SUIT_BONUS_MAP and SUIT_BONUS_MAP[eff] == suit:
+                ar1 += 3.0
+        if in_joy:
+            m1 *= 1.5
+            ar1 *= 1.5
+            has_mul = True
+        # Compose triggers times
+        if not has_mul:
+            card_ops.append((db1 * triggers, 1.0, ar1 * triggers, False))
+        else:
+            db = db1 * triggers
+            m = 1.0
+            ar = 0.0
+            for _ in range(triggers):
+                m = m * m1
+                ar = ar * m1 + ar1
+            card_ops.append((db, m, ar, True))
+    return tuple(card_ops), tuple((m, ar, db) for db, m, ar, _ in card_ops)
+
+
+@lru_cache(maxsize=32768)
+def _classify(codes, radiate, alliance, jump):
+    """Cache only immutable hand geometry. Scores and growth stay local."""
+    n = len(codes)
+    if not 1 <= n <= 5:
+        raise ValueError('Expected 1–5 cards')
+    if n == 1:
+        return HT_HIGH, codes, 1, 0
+    if n == 2:
+        a, b = codes
+        if CARD_RANK[a] == CARD_RANK[b]:
+            return HT_PAIR, codes, 1, 0
+        used = codes if radiate else (a if CARD_RANK[a] > CARD_RANK[b] else b,)
+        return HT_HIGH, used, 2, 0
+
+    ranks = tuple(map(CARD_RANK.__getitem__, codes))
+    distinct = len(set(ranks))
+    if n == 5 and distinct == 1:
+        return -1, (), 1, 1
+    is_flush = is_straight = False
+    if n == 5:
+        suits = CARD_ALLIANCE_SUIT if alliance else CARD_SUIT
+        is_flush = suits[codes[0]] == suits[codes[1]] == suits[codes[2]] == suits[codes[3]] == suits[codes[4]]
+        if distinct == 5:
+            rmask = (1 << ranks[0]) | (1 << ranks[1]) | (1 << ranks[2]) | (1 << ranks[3]) | (1 << ranks[4])
+            is_straight = rmask in (JUMP_STRAIGHT_MASKS if jump else STRAIGHT_MASKS)
+    if distinct == n:
+        max_c = 1
+    elif distinct == n - 1:
+        max_c = 2
+    else:
+        max_c = max(map(ranks.count, ranks))
+
+    if is_straight and is_flush:
+        ht = HT_STRAIGHT_FLUSH
+    elif max_c == 4:
+        ht = HT_FOUR
+    elif max_c == 3 and n == 5 and distinct == 2:
+        ht = HT_FULL_HOUSE
+    elif is_flush:
+        ht = HT_FLUSH
+    elif is_straight:
+        ht = HT_STRAIGHT
+    elif max_c == 3:
+        ht = HT_THREE
+    elif max_c == 2 and distinct == n - 2:
+        ht = HT_TWO_PAIR
+    elif max_c == 2:
+        ht = HT_PAIR
+    else:
+        ht = HT_HIGH
+
+    if radiate:
+        used = codes
+    elif ht == HT_HIGH:
+        # First occurrence of max rank (matches python max(cards, key=rank))
+        best_c = codes[0]
+        best_r = ranks[0]
+        for i in range(1, n):
+            if ranks[i] > best_r:
+                best_r = ranks[i]
+                best_c = codes[i]
+        used = (best_c,)
+    elif ht in (HT_FOUR, HT_THREE, HT_TWO_PAIR, HT_PAIR):
+        used = codes if max_c == n or (ht == HT_TWO_PAIR and n == 4) else tuple(
+            c for c, r in zip(codes, ranks) if ranks.count(r) > 1
+        )
+    else:
+        used = codes
+    return ht, used, distinct, 0
+
 class CompiledScorer:
     """Exact zero-diff fast evaluator matching advise.evaluate(..., enhanced=True)."""
 
@@ -227,7 +354,7 @@ class CompiledScorer:
         'total_levels', 'has_unused_knower', 'has_erjin', 'has_pair_knower',
         'has_five_knower', 'has_flush_knower', 'has_straight_knower',
         'has_face_knower', 'has_kq_knower', 'has_odd_knower', 'has_even_knower',
-        'suit_bonus_suits', '_score_cache', '_base_cache', 'proposal_cache', 'suits', 'joy', 'flush_value',
+        'suit_bonus_suits', '_score_cache', '_base_cache', 'proposal_key', 'proposal_cache', 'suits', 'joy', 'flush_value',
     )
 
     def __init__(self, st: dict, joy=()):
@@ -294,55 +421,15 @@ class CompiledScorer:
             if eff in ('储君之冠', '偶合之冠', '奇巧之冠', '首秀', '上流阶层', '加冕') or eff in SUIT_BONUS_MAP:
                 per_card_effects.append(eff)
 
-        card_ops = []
-        for code in range(52):
-            v = CARD_VAL[code]
-            face = all_face or CARD_FACE[code]
-            even = CARD_EVEN[code]
-            odd = CARD_ODD[code]
-            kq = CARD_KQ[code]
-            suit = CARD_SUIT[code]
-            in_joy = code in joy_set
-            triggers = 1 + int(odd_top and odd) + int(even_top and even) + int(encore and face)
-            # Single-trigger exact affine: blue += db1, red = red * m1 + ar1
-            db1 = v
-            m1 = 1.0
-            ar1 = 0.0
-            has_mul = False
-            for eff in per_card_effects:
-                if eff == '储君之冠':
-                    db1 += 3
-                    ar1 += 2.0
-                elif eff == '偶合之冠' and even:
-                    ar1 += 4.0
-                elif eff == '奇巧之冠' and odd:
-                    db1 += 31
-                elif eff == '首秀' and face:
-                    ar1 += 6.0
-                elif eff == '上流阶层' and face:
-                    db1 += 30
-                elif eff == '加冕' and kq:
-                    m1 *= 2.0
-                    ar1 *= 2.0
-                    has_mul = True
-                elif eff in SUIT_BONUS_MAP and SUIT_BONUS_MAP[eff] == suit:
-                    ar1 += 3.0
-            if in_joy:
-                m1 *= 1.5
-                ar1 *= 1.5
-                has_mul = True
-            # Compose triggers times
-            if not has_mul:
-                card_ops.append((db1 * triggers, 1.0, ar1 * triggers, False))
-            else:
-                db = db1 * triggers
-                m = 1.0
-                ar = 0.0
-                for _ in range(triggers):
-                    m = m * m1
-                    ar = ar * m1 + ar1
-                card_ops.append((db, m, ar, True))
-        self.card_ops = tuple(card_ops)
+        profile = (tuple(per_card_effects), odd_top, even_top, encore, all_face, joy_set)
+        self.card_ops = card_tables(profile)[0]
+        self.proposal_key = (
+            self.alliance, self.jump, self.radiate, '稳定结构' in names,
+            '孤行之冠' in names or '弃子之冠' in names,
+            profile if (self.radiate or self.has_odd_knower or self.has_even_knower or
+                        self.has_kq_knower or self.has_face_knower or self.suit_bonus_suits or
+                        self.joy or '储君之冠' in names) else None,
+        )
 
         # Precompile post-card knower ops in exact slot order
         # Tuple: (opcode, k_blue, k_red, k_mult, k_joy, grow_pos_or_neg1)
@@ -358,10 +445,10 @@ class CompiledScorer:
             gdim = GROW_NAMES.index(n) if gpos >= 0 else -1
             post_ops.append((op, kb, kr, km, kj, gpos, gdim))
         self.post_ops = tuple(post_ops)
+        self.proposal_cache = None
         self._score_cache = {}
         self._base_cache = {} if (self.active_grows or self.has_last_stand or self.has_thrift
                                   or self.has_qiongtu) else None
-        self.proposal_cache = {}
         # Representative non-straight flush for rollout draw valuation only.
         self.flush_value = tuple(
             self.eval_codes((48, 32, 20, 12, 4), False, d)[0] for d in range(5)
@@ -379,73 +466,7 @@ class CompiledScorer:
 
         `codes` MUST be in play order (same left-to-right order passed to advise.evaluate).
         """
-        n = len(codes)
-        if not 1 <= n <= 5:
-            raise ValueError('Expected 1–5 cards')
-        if n == 1:
-            return HT_HIGH, codes, 1, 0
-        if n == 2:
-            a, b = codes
-            if CARD_RANK[a] == CARD_RANK[b]:
-                return HT_PAIR, codes, 1, 0
-            used = codes if self.radiate else (a if CARD_RANK[a] > CARD_RANK[b] else b,)
-            return HT_HIGH, used, 2, 0
-
-        ranks = tuple(map(CARD_RANK.__getitem__, codes))
-        distinct = len(set(ranks))
-        if n == 5 and distinct == 1:
-            return -1, (), 1, 1
-        is_flush = is_straight = False
-        if n == 5:
-            suits = self.suits
-            is_flush = suits[codes[0]] == suits[codes[1]] == suits[codes[2]] == suits[codes[3]] == suits[codes[4]]
-            if distinct == 5:
-                rmask = (1 << ranks[0]) | (1 << ranks[1]) | (1 << ranks[2]) | (1 << ranks[3]) | (1 << ranks[4])
-                is_straight = rmask in (JUMP_STRAIGHT_MASKS if self.jump else STRAIGHT_MASKS)
-        if distinct == n:
-            max_c = 1
-        elif distinct == n - 1:
-            max_c = 2
-        else:
-            max_c = max(map(ranks.count, ranks))
-
-        if is_straight and is_flush:
-            ht = HT_STRAIGHT_FLUSH
-        elif max_c == 4:
-            ht = HT_FOUR
-        elif max_c == 3 and n == 5 and distinct == 2:
-            ht = HT_FULL_HOUSE
-        elif is_flush:
-            ht = HT_FLUSH
-        elif is_straight:
-            ht = HT_STRAIGHT
-        elif max_c == 3:
-            ht = HT_THREE
-        elif max_c == 2 and distinct == n - 2:
-            ht = HT_TWO_PAIR
-        elif max_c == 2:
-            ht = HT_PAIR
-        else:
-            ht = HT_HIGH
-
-        if self.radiate:
-            used = codes
-        elif ht == HT_HIGH:
-            # First occurrence of max rank (matches python max(cards, key=rank))
-            best_c = codes[0]
-            best_r = ranks[0]
-            for i in range(1, n):
-                if ranks[i] > best_r:
-                    best_r = ranks[i]
-                    best_c = codes[i]
-            used = (best_c,)
-        elif ht in (HT_FOUR, HT_THREE, HT_TWO_PAIR, HT_PAIR):
-            used = codes if max_c == n or (ht == HT_TWO_PAIR and n == 4) else tuple(
-                c for c, r in zip(codes, ranks) if ranks.count(r) > 1
-            )
-        else:
-            used = codes
-        return ht, used, distinct, 0
+        return _classify(codes, self.radiate, self.alliance, self.jump)
 
     def eval_codes(
         self,
@@ -455,9 +476,10 @@ class CompiledScorer:
         grown: tuple[int, ...] = (),
     ) -> tuple[int, int, tuple[int, ...], tuple[int, ...]]:
         """Return (score, hand_type, used_codes, gain_tuple). Exact match to advise.evaluate(enhanced=True)."""
-        edisc = self.effective_disc(disc)
-        elast = last_play if self.has_last_stand else False
-        key = (codes, elast, edisc, grown)
+        if self._base_cache is None:
+            key = codes
+        else:
+            key = (codes, self.has_last_stand and last_play, self.effective_disc(disc), grown)
         cached = self._score_cache.get(key)
         if cached is not None:
             return cached
@@ -669,6 +691,8 @@ def add_growth(a: tuple[int, ...], b: tuple[int, ...]) -> tuple[int, ...]:
         return b
     if not b:
         return a
+    if len(a) == len(b) == 1:
+        return (a[0] + b[0],)
     return tuple(x + y for x, y in zip(a, b))
 
 

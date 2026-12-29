@@ -288,8 +288,14 @@ class Strategy:
             rnd, total = self._round_numbers()
         return (rnd, total) if rnd and rnd < total else (None, None)
 
-    def should_refresh(self, money, price, count):
+    def should_refresh(self, money, price, count, *, allow_sale=False):
         rnd, total = self.refresh_rounds()
+        if self.policy == PRECISION_POLICY:
+            if (not rnd or type(money) is not int or type(price) is not int
+                    or type(count) is not int or count not in (0, 1)
+                    or not 4 <= price <= 4 + count):
+                return False
+            return self._precision_should_refresh(money, price, count, rnd, total, allow_sale=allow_sale)
         if not rnd or count not in (0, 1) or not 4 <= price <= 4+count:
             return False
         # 前期保留四档利息。最后三店逐步放开，换完至少还买得起一瓶拉格。边沁的牌组没有利息，攒着没用。
@@ -337,6 +343,63 @@ class Strategy:
             return max(role_default, hand - priv)
         return max(1, hand - priv)
 
+    def _precision_slots(self):
+        if self.stock is not None:
+            if not (isinstance(self.stock, tuple) and len(self.stock) == 2):
+                return None
+            owned, cap = self.stock
+            if type(owned) is not int or type(cap) is not int or not 0 <= owned <= cap <= 9:
+                return None
+            # Mid-run stock can report occupied unverified slots; never fabricate free slots.
+            free = max(0, cap - max(owned, len(self.knowers)))
+            return len(self.knowers) + free
+        default = 6 if self.role == 2 else (4 if self.role == 5 else 5)
+        return max(len(self.knowers), default)
+
+    def _precision_shop_state(self, slots):
+        if self.round_shape:
+            _, plays, disc = self.round_shape
+        else:
+            plays = 3 if self.role == 2 else 4
+            disc = 3
+        return dict(
+            knowers=self.knowers,
+            levels=self.latest_levels,
+            slots=slots,
+            no_face=self.role == 3,
+            suits='MF' if self.role == 6 else 'MRSF',
+            copies=2 if self.role == 6 else 1,
+            base_hand=self._precision_base_hand(),
+            max_plays=plays,
+            max_disc=disc,
+        )
+
+    def _precision_can_sale_for_refresh(self, allow_sale):
+        held = self.knowers
+        return (
+            bool(allow_sale)
+            and self.role == 1
+            and not self.sold
+            and not self.base_hand_uncertain
+            and self.shop_round() is not None
+            and self.round_shape is not None
+            and (self.stock is None or self.stock[0] == len(held))
+            and 1 <= len(held) <= 6
+            and all(k.get('paid') and k.get('description') for k in held)
+        )
+
+    def _precision_should_refresh(self, money, price, count, rnd, total, *, allow_sale=False):
+        if self.hold or type(money) is not int or money - price < 3:
+            return False
+        slots = self._precision_slots()
+        if slots is None:
+            return False
+        state = self._precision_shop_state(slots)
+        shop = precision_shop.PrecisionShop(
+            state, money, rnd, total, role=self.role, cur_target=self.target,
+        )
+        return shop.should_refresh(price, count, allow_sale=self._precision_can_sale_for_refresh(allow_sale))
+
     def _precision_shop(self, offers):
         """按已核验商品、真实槽位和回合估值。异常读数不回退到其他购物策略。"""
         rnd, total = self._round_numbers()
@@ -344,11 +407,6 @@ class Strategy:
             return None
         if any(type(o.clues) is not int or o.clues != offers[0].clues for o in offers):
             return None
-        if self.round_shape:
-            _, plays, disc = self.round_shape
-        else:
-            plays = 3 if self.role == 2 else 4
-            disc = 3
         white = [o for o in offers if o.category == 'white']
         if white:
             if any(type(o.owned) is not int or o.owned != len(self.knowers)
@@ -358,7 +416,9 @@ class Strategy:
                 return None
             slots = white[0].capacity
         else:
-            slots = self.stock[1] if self.stock else 5
+            slots = self._precision_slots()
+            if slots is None:
+                return None
 
         candidates = []
         for o in offers:
@@ -373,17 +433,7 @@ class Strategy:
             return None
 
         items = [dict(name=o.name, desc=o.description, price=o.price) for o in candidates]
-        state = dict(
-            knowers=self.knowers,
-            levels=self.latest_levels,
-            slots=slots,
-            no_face=self.role == 3,
-            suits='MF' if self.role == 6 else 'MRSF',
-            copies=2 if self.role == 6 else 1,
-            base_hand=self._precision_base_hand(),
-            max_plays=plays,
-            max_disc=disc,
-        )
+        state = self._precision_shop_state(slots)
         shop = precision_shop.PrecisionShop(
             state, candidates[0].clues, rnd, total, role=self.role, cur_target=self.target,
         )

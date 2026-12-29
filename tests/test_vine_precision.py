@@ -367,19 +367,73 @@ class PrecisionBoundaryTest(unittest.TestCase):
         self.assertIsNone(precision_exact.certified_multi_play_finish(hand, roots, 110, 4, 0, scorer, (), 0,
                                                                      max_nodes=1))
 
-    def test_farm_tie_short_hand_and_coin_guard(self):
-        st = dict(plays=2, disc=0, pile=0, knowers=[_knower('双射之冠')], levels={}, cur_round='6/14', money=24)
-        for role, need, mode in ((4, 341, 'one_play_win'), (4, 350, 'safe_growth_farm'), (1, 350, 'one_play_win')):
-            stats = {}
-            action, indices, result = precision_play.choose('AM AR 2S 2F'.split(), dict(st, role=role),
-                                                             need, stats=stats)
-            self.assertEqual(stats['precision_mode'], mode)
-            if mode == 'safe_growth_farm':
-                self.assertEqual(indices, [3, 4])
-                self.assertLess(result['分数'], need - 1)
+    def test_bank_win_even_with_zero_income_or_capped_interest(self):
+        st = dict(plays=2, disc=0, pile=0, knowers=[_knower('双射之冠')], levels={}, cur_round='6/14')
+        for role, money in ((4, 24), (1, 25)):
+            for need in (341, 350):
+                stats = {}
+                action, indices, result = precision_play.choose(
+                    'AM AR 2S 2F'.split(), dict(st, role=role, money=money), need, stats=stats)
+                self.assertEqual(stats['precision_mode'], 'one_play_win')
+                self.assertEqual((action, indices), ('play', [1, 2]))
+                self.assertGreaterEqual(result['分数'], need)
         s = vine_plan.Strategy()
         s.policy, s.pile = vine_plan.PRECISION_POLICY, 0
         self.assertEqual(s.decide(['??', 'aR'], 1, 2, 10, {})[:2], ('play', (1,)))
+
+    def test_click_cost_and_growth_horizon(self):
+        hand = 'AM AR KM QM JM 8M 6F 2F'.split()
+        st = dict(plays=3, disc=2, levels={}, knowers=[], cur_round='6/14')
+        for target, size in ((21, 1), (90, 2)):
+            action, idx, result = precision_play.choose(hand, st, target)
+            self.assertEqual((action, len(idx)), ('play', size))
+            self.assertGreaterEqual(result['分数'], target)
+        st['knowers'] = [_knower('双射之冠')]
+        self.assertEqual(len(precision_play.choose(hand, st, 21)[1]), 2)
+        st['cur_round'] = '13/14'
+        self.assertEqual(len(precision_play.choose(hand, st, 21)[1]), 1)
+        credit = precision_play._time_credit
+        self.assertGreater(credit(1, 0, 10, 0, 0, 0), credit(0, 1, 2, 0, 0, 0))
+        self.assertAlmostEqual(credit(1, 1, 5, 0, 0, 0) - credit(1, 0, 10, 0, 0, 0), 5.15)
+        self.assertEqual(precision_core.economy_for_role(4), precision_core.EconomyRules(1, 1, False, 0))
+
+    def test_redraw_before_two_plays_requires_a_proof_and_supports_guaranteed_backup(self):
+        hand = 'AM AR KM KR 7M 6F 4M 2F'.split()
+        st = dict(plays=2, disc=1, pile=1, levels={}, knowers=[_knower('血亲之冠')])
+        for unseen, action in (
+            (['3M'], 'discard'),
+            (['3M', '3S'], 'discard'),
+            (['3M', '3S', '3F', '3R', '4S'], 'play'),
+        ):
+            st['seen'] = [c for c in precision_core.CARD_STR if c not in hand and c not in unseen]
+            stats = {}
+            actual, idx, _ = precision_play.choose(hand, st, 190, stats=stats)
+            self.assertEqual((actual, stats['proof_status']), (action, 'CERTIFIED'))
+            if actual == 'discard':
+                self.assertEqual(len(idx), 1)
+                self.assertNotEqual(hand[idx[0] - 1][1], 'M')
+        # Astra #4 Kulati 11,480-branch counterexample: 21M + 21F in 42-card pile; discard 3 Feathers keeping AA+KK backup.
+        kulati_hand = 'AM AM KM KM QF QF 7F 4F'.split()
+        seen = ['2M', '2F']
+        kst = dict(plays=2, disc=3, pile=42, role=6, suits='MF', copies=2,
+                   seen=seen, levels={}, knowers=[], cur_round='2/14')
+        stats = {}
+        actual, idx, _ = precision_play.choose(kulati_hand, kst, 191, stats=stats)
+        self.assertEqual((actual, stats['precision_mode'], stats['proof_status']),
+                         ('discard', 'certified_redraw', 'CERTIFIED'))
+        self.assertEqual(idx, [6, 7, 8])
+
+    def test_cached_trajectory_preserves_slot_order_levels_and_draw_order(self):
+        hand = precision_core.encode_cards('AM AR KR 9M 8M 7M 5S 3F'.split())
+        deck = list(precision_core.encode_cards('2M 2R 9S 4S 7R TF'.split()))
+        for names in (['节俭', '双射之冠'], ['最后一战', '双射之冠'], ['双射之冠', '最后一战']):
+            for pair in ([45, 4], [60, 6]):
+                scorer = precision_core.CompiledScorer(dict(knowers=[_knower(n) for n in names],
+                                                           levels={'成对': pair}))
+                for draw in (deck, deck[::-1], deck):
+                    args = (hand, draw, 2, 1, 1700, scorer, scorer.slot_growth_weights())
+                    expected = precision_play._rollout(*args, (), None)[:5]
+                    self.assertEqual(precision_play.rollout_from_state(*args), expected)
 
     def test_paired_holdout_and_deadline(self):
         self.assertEqual(precision_play.paired_pvalue(5, 0), 1 / 32)
@@ -397,6 +451,179 @@ class PrecisionBoundaryTest(unittest.TestCase):
                 self.assertEqual(stats['paired_pvalue'], precision_play.paired_pvalue(
                     stats['paired_b'], stats['paired_c']))
                 self.assertTrue(0 < stats['validation_samples'] < stats['sample_count'])
+
+
+class PrecisionShopSpeedTest(unittest.TestCase):
+    def setUp(self):
+        self.st = dict(knowers=[], levels={}, slots=5)
+        self.pair = [dict(name='双射之冠', desc='打出的传闻包含成对类型+8可信度', price=5),
+                     dict(name='孪生之冠', desc='成对时增加传闻', price=5)]
+
+    def test_seconds_and_prefix_reuse(self):
+        shop = precision_shop.PrecisionShop(self.st, 10, 13, 14, role=1)
+        item = [dict(name='琥珀拉格', price=3, desc='提升成对等级')]
+        cand, = shop.candidates(item)
+
+        def play(hand, deck, p, d, need, scorer, weights):
+            fast = scorer.base_blue != precision_core.CompiledScorer(self.st).base_blue
+            return 1, p - (1 if fast else 2), d - (0 if fast else 1), (), need
+
+        with patch.object(precision_shop, 'rollout_from_state', side_effect=play) as roll:
+            shop.evaluate_loadout(self.st, 3)
+            base = shop.evaluate_loadout(self.st, 8)[0]
+            self.assertEqual(roll.call_count, 8)
+            again = precision_shop.PrecisionShop(self.st, 10, 13, 14, role=1)
+            again.evaluate_loadout(self.st, 3)
+            self.assertEqual(roll.call_count, 8)
+            again.should_refresh(4, 0)
+            self.assertEqual(roll.call_count, 12)
+            gain = shop.evaluate_loadout(cand.state, 8)[0] - base
+            self.assertAlmostEqual(gain, 13.56 + 5.31)
+            self.assertAlmostEqual(shop._net_gain(cand, item, gain), gain - 5.1)
+
+    def test_refresh_respects_survival_speed_and_budget(self):
+        shop = precision_shop.PrecisionShop(self.st, 10, 5, 14, role=1)
+        self.assertTrue(shop.should_refresh(4, 0))
+        self.assertEqual(shop.choose([], allow_refresh=True, refreshes=1, refresh_price=5).kind, 'reroll')
+        self.assertEqual(shop.choose([]).kind, 'leave')
+        for price, count in [(5, 0), (3, 0), (4.0, 0), (4, True), (5, 2)]:
+            self.assertFalse(shop.should_refresh(price, count))
+        self.assertFalse(precision_shop.PrecisionShop(self.st, 7, 5, 14).should_refresh(5, 1))
+        rich = precision_shop.PrecisionShop(self.st, 50, 10, 14, role=1)
+        with patch.object(precision_shop, 'rollout_from_state', return_value=(1, 3, 3, (), 50000)):
+            self.assertFalse(rich.should_refresh(4, 0))
+            self.assertEqual(rich.choose(self.pair, allow_refresh=True).kind, 'leave')
+
+    def test_strategy_should_refresh_routes_precision_policy_dynamically(self):
+        s = vine_plan.Strategy()
+        s.policy = vine_plan.PRECISION_POLICY
+        s.role = 1
+        s.round = '5/14'
+        self.assertTrue(s.should_refresh(10, 4, 0))
+        # P2-05: invalid types return False instead of raising TypeError
+        for bad_m, bad_p, bad_c in ((None, 4, 0), (11, None, 0), (11, 4, None), (True, 4, 0), (11, True, 0)):
+            self.assertFalse(s.should_refresh(bad_m, bad_p, bad_c))
+        s.hold = True
+        self.assertFalse(s.should_refresh(30, 4, 0))
+        s.hold = False
+        # P2-02: full stock with partially verified knowers must not fabricate free slots; abnormal stock rejected
+        s.knowers = [_knower('最后一战'), _knower('双子之冠')]
+        s.stock = (5, 5)
+        self.assertEqual(s._precision_slots(), 2)
+        self.assertFalse(s.should_refresh(10, 4, 0))
+        s.stock = (6, 5)
+        self.assertIsNone(s._precision_slots())
+        self.assertFalse(s.should_refresh(30, 4, 0))
+        # P2-03 & P2-B: default allow_sale=False blocks sale-dependent full-slot refresh;
+        # even with allow_sale=True, incomplete round_shape or stock/knowers mismatch blocks sale credit.
+        s.stock = None
+        s.round_shape = None
+        s.knowers = [_knower(n, paid=6, fated=False, description='已核验知情者')
+                     for n in ('奇数至上', '最后一战', '双子之冠', '二进之冠', '首秀')]
+        self.assertFalse(s.should_refresh(10, 4, 0))
+        self.assertFalse(s.should_refresh(10, 4, 0, allow_sale=True))
+        s.round_shape = (8, 4, 3)
+        self.assertTrue(s.should_refresh(10, 4, 0, allow_sale=True))
+        s.knowers = s.knowers[:3]
+        s.stock = (5, 5)
+        self.assertFalse(s.should_refresh(10, 4, 0, allow_sale=True))
+        s.stock = None
+        with patch.object(precision_shop, 'rollout_from_state', return_value=(1, 3, 3, (), 50000)):
+            self.assertFalse(s.should_refresh(50, 4, 0, allow_sale=True))
+
+    def test_stage3_p1_swap_confirmation_and_immutable_cache_regressions(self):
+        # P1-01: loss in screening decks (0..2) cannot pass when confirmation slice (3..35) is tied 18-18.
+        held = _knower('节俭', paid=6, description='根据剩余次数增加传闻', fated=False)
+        shop = precision_shop.PrecisionShop(dict(knowers=[held], levels={}, slots=1), 5, 3, 14, role=1)
+
+        def simulate_screen_bias(st, start, stop):
+            swap = st['knowers'][0]['name'] == '双射之冠'
+            out = []
+            for i in range(start, stop):
+                won = (i in (1, 2) or 3 <= i <= 20) if swap else (i == 0 or 3 <= i <= 20)
+                out.append(precision_shop._Path(loss=10 if swap else 60, survived=False, won=won))
+            return out
+
+        with patch.object(shop, '_simulate', side_effect=simulate_screen_bias):
+            self.assertEqual(shop.choose(self.pair[:1]).kind, 'leave')
+
+        # P1-01 residual: zero survivors on confirmation slice (3..35) must reject swap even if before_all == after_all == {0}.
+        ks_zero = [
+            _knower('安可', paid=6, fated=False, description='人物再触发'),
+            _knower('同盟', paid=6, fated=False, description='花色合并'),
+            _knower('血蔷之冠', paid=6, fated=False, description='蔷薇加分'),
+            _knower('二进之冠', paid=18, fated=False, description='双发加分'),
+            _knower('霜雪之冠', paid=6, fated=False, description='雪花加分'),
+        ]
+        shop_zero = precision_shop.PrecisionShop(dict(knowers=ks_zero, levels={}, slots=5), 14, 9, 14, role=1)
+        silver = [dict(name='白银生长', desc='回合结束时获得4则秘密线索', price=4)]
+        self.assertEqual(shop_zero.choose(silver, allow_sale=True).kind, 'leave')
+
+        # P1-02: two-card synergy cannot approve a swap whose first step fails standalone confirmation.
+        ks = [
+            _knower('偶数至上', paid=6, fated=False, description='偶数加分'),
+            _knower('孪生之冠', paid=6, fated=True, description='成对加分'),
+            _knower('亲与爱', paid=6, fated=True, description='同族加分'),
+            _knower('奇数至上', paid=6, fated=True, description='奇数加分'),
+            _knower('二进之冠', paid=6, fated=True, description='双发加分'),
+        ]
+        st_full = dict(knowers=ks, levels={}, slots=5)
+        shop_full = precision_shop.PrecisionShop(st_full, 15, 9, 14, role=1)
+        items = [
+            dict(name='同盟', desc='月牙与蔷薇视为同一花色，雪花与羽毛视为同一花色', price=6),
+            dict(name='同心拉格', desc='提升同族等级,+15传闻+3可信度', price=3),
+        ]
+        self.assertEqual(shop_full.choose([items[0]], allow_sale=True).kind, 'leave')
+        self.assertEqual(shop_full.choose(items, allow_sale=True).kind, 'leave')
+
+        # P2-01: cached _Scenario paths and decks are immutable across shop instances.
+        s1 = precision_shop.PrecisionShop(self.st, 10, 5, 14, role=1)
+        s2 = precision_shop.PrecisionShop(self.st, 10, 5, 14, role=1)
+        p1 = s1._samples(self.st, 3)[0]
+        with self.assertRaises(AttributeError):
+            p1.loss = 999.0
+        self.assertIsInstance(s1._scenario._get_decks(3, 101), tuple)
+        self.assertIsInstance(s1._scenario._get_decks(3, 101)[0], tuple)
+        self.assertEqual(s1._samples(self.st, 3)[0].loss, s2._samples(self.st, 3)[0].loss)
+
+    def test_interest_steps_cap_and_role_four(self):
+        def penalty(m, role):
+            shop = precision_shop.PrecisionShop(self.st, m, 5, 14, role=role)
+            return shop._economic_penalty(4, False) / shop._coin_value()
+
+        self.assertGreater(penalty(20, 1), penalty(24, 1))
+        self.assertAlmostEqual(penalty(30, 1), 4)
+        self.assertEqual(penalty(20, 4), penalty(24, 4))
+
+    def test_synergy_uses_distinct_affordable_slots_then_replans(self):
+        shop = precision_shop.PrecisionShop(self.st, 10, 3, 14, role=1)
+        plan = shop.choose(self.pair)
+        self.assertEqual(plan.kind, 'buy')
+        self.assertIn('+', plan.reason)
+        first = list(shop.candidates(self.pair))[plan.slot]
+        follow = precision_shop.PrecisionShop(first.state, 5, 3, 14, role=1)
+        self.assertEqual(follow.choose([self.pair[1 - plan.slot]]).kind, 'buy')
+        poor = precision_shop.PrecisionShop(self.st, 9, 3, 14, role=1)
+        self.assertNotIn('+', poor.choose(self.pair).reason)
+        self.assertEqual(self.st['knowers'], [])
+
+    def test_paired_rescues_can_outweigh_one_loss(self):
+        held = _knower('节俭', paid=6, description='根据剩余次数增加传闻', fated=False)
+        shop = precision_shop.PrecisionShop(dict(knowers=[held], levels={}, slots=1), 5, 3, 14, role=1)
+
+        def simulate(st, start, stop):
+            swap = st['knowers'][0]['name'] == '双射之冠'
+            return [precision_shop._Path(loss=10 if swap else 60, survived=False,
+                                         won=i != 4 if swap else i < 20) for i in range(start, stop)]
+
+        with patch.object(shop, '_simulate', side_effect=simulate):
+            plan = shop.choose(self.pair[:1])
+            self.assertEqual((plan.kind, plan.sell_index, plan.refund), ('swap', 0, 3))
+            self.assertAlmostEqual(plan.gain, 50 - 9.6 - shop._economic_penalty(2, False))
+            self.assertEqual(shop.choose(self.pair[:1], allow_sale=False).kind, 'leave')
+        for changes in (dict(fated=True), dict(fated=None), dict(sellable=False),
+                        dict(description=''), dict(name='未知'), dict(name='特权')):
+            self.assertIsNone(precision_shop.refund_for(dict(held, **changes)))
 
 
 class PrecisionShopTrajectoryTest(unittest.TestCase):
@@ -432,30 +659,34 @@ class PrecisionShopTrajectoryTest(unittest.TestCase):
         self.assertEqual(calls, [6001, 8001, 20001])
 
     def test_swap_cannot_trade_a_safe_deck_for_another_at_equal_win_rate(self):
-        held = _knower('节俭', paid=6, fated=False)
+        held = _knower('节俭', paid=6, fated=False, description='根据剩余次数增加传闻')
         shop = precision_shop.PrecisionShop(dict(knowers=[held], levels={}, slots=1), 15, 1, 14, role=1)
         item = dict(name='双射之冠', price=6, desc='打出的传闻包含成对类型+8可信度')
         self.assertEqual(len(list(shop.candidates([item]))), 1)
 
-        def evaluate(st, n_decks):
+        def simulate(st, start, stop):
             swap = st['knowers'][0]['name'] == '双射之冠'
-            shop._survivors[shop._state_key(st, n_decks)] = {1} if swap else {0}
-            return float(swap), 1 / n_decks, .5
+            return [precision_shop._Path(loss=0 if swap else 60, won=i % 2 == int(swap), survived=False)
+                    for i in range(start, stop)]
 
-        with patch.object(shop, 'evaluate_loadout', side_effect=evaluate):
+        with patch.object(shop, '_simulate', side_effect=simulate):
             self.assertEqual(shop.choose([item]).kind, 'leave')
+        self.assertIn(shop._state_key(shop.st, 36), shop._survivors)
 
     def test_impossible_swap_blocked_before_simulation_and_bound_dominates_growth(self):
         ks = [_knower(n) for n in ('双射之冠', '同盟', '跳跃', '奇数至上', '偶数至上')]
         scorer = precision_core.CompiledScorer(dict(knowers=ks))
         deck = tuple(range(52))
         self.assertLess(scorer.round_upper_bound(deck, 8, 4, 3), 37501)
-        ks[0] = _knower('孤行之冠', red=240, paid=6, fated=False)
+        ks[0] = _knower('孤行之冠', red=240, paid=6, fated=False, description='计分时每有1张不计分的传闻+4可信度')
         for k in ks[1:]:
-            k.update(paid=6, fated=True)
+            k.update(paid=6, fated=True, description='已核验宿命知情者')
         st = dict(knowers=ks, levels={}, slots=5)
         shop = precision_shop.PrecisionShop(st, 12, 13, 14, role=1)
-        self.assertEqual(list(shop.candidates([dict(name='双射之冠', price=6)])), [])
+        with patch.object(precision_core.CompiledScorer, 'round_upper_bound',
+                          wraps=precision_core.CompiledScorer.round_upper_bound, autospec=True) as bound:
+            self.assertEqual(list(shop.candidates([dict(name='双射之冠', price=6, desc='成对加分')])), [])
+            self.assertGreaterEqual(bound.call_count, 1)
         for names in (precision_core.GROW_NAMES + ('最后一战', '苦修'), ('辐射', '首秀', '加冕', '安可')):
             scorer = precision_core.CompiledScorer(dict(knowers=[_knower(n, mult=1.3, joy=1.5) for n in names]))
             ceiling = scorer.round_upper_bound(deck, 8, 4, 3)

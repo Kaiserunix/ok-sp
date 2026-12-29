@@ -2,6 +2,7 @@
 from collections import Counter
 from functools import lru_cache
 from itertools import combinations
+from math import comb
 
 from .precision_core import (
     CARD_ALLIANCE_SUIT,
@@ -14,6 +15,7 @@ from .precision_core import (
     CARD_SUIT,
     CARD_VAL,
     CompiledScorer,
+    card_tables,
     JUMP_STRAIGHT_MASKS_LIST,
     RootMove,
     STRAIGHT_MASKS_LIST,
@@ -67,10 +69,20 @@ def fast_proposals(hand: tuple[int, ...], scorer: CompiledScorer) -> tuple[tuple
 
 
 def proposal_data(hand, scorer):
-    """Cache immutable proposals and draw cores per ordered hand and compiled loadout."""
-    cached = scorer.proposal_cache.get(hand)
-    if cached is not None:
-        return cached
+    """Reuse only identical ordered hands and card-effect profiles across shop projections."""
+    if scorer.proposal_cache is None:
+        return _proposals(hand, scorer.proposal_key)
+    data = scorer.proposal_cache.get(hand)
+    if data is None:
+        # Random root simulations have little reuse across decisions.
+        data = _build_proposals(hand, scorer.proposal_key)
+        if len(scorer.proposal_cache) < 8192:
+            scorer.proposal_cache[hand] = data
+    return data
+
+
+def _build_proposals(hand, key):
+    alliance, jump, radiate, need_exact2, need_max_u, profile = key
     n = len(hand)
     if not n:
         return (), (), ()
@@ -78,7 +90,7 @@ def proposal_data(hand, scorer):
     pairs = []
     triples = []
     suits = ([], [], [], [])
-    suit_ids = scorer.suits
+    suit_ids = CARD_ALLIANCE_SUIT if alliance else CARD_SUIT
     rank_mask = 0
     # Rollout hands are sorted. Equal ranks are contiguous, including exact duplicates.
     prev = -1
@@ -105,16 +117,20 @@ def proposal_data(hand, scorer):
             if r != s:
                 out.append(a + b if r > s else b + a)
 
-    ops = scorer.card_ops
-    if (scorer.has_odd_knower or scorer.has_even_knower or scorer.has_kq_knower
-            or scorer.has_face_knower or scorer.suit_bonus_suits or scorer.joy):
+    if profile is not None:
+        ops, mult_priority = card_tables(profile)
         high_blue = max(hand, key=ops.__getitem__)
         if high_blue != hand[0]:
             out.append((high_blue,))
-        high_mult = max(hand, key=lambda c: (ops[c][1], ops[c][2], ops[c][0]))
+        high_mult = max(hand, key=mult_priority.__getitem__) if profile[0] or profile[-1] else high_blue
         if high_mult != hand[0] and high_mult != high_blue:
             out.append((high_mult,))
     best_suit = max(suits, key=len)
+    if profile and (profile[1] or profile[2]) and 2 <= len(best_suit) <= 4:
+        for sg in suits:
+            if (sg is not best_suit and len(sg) == len(best_suit)
+                    and sum(ops[c][0] for c in sg) > sum(ops[c][0] for c in best_suit)):
+                best_suit = sg
     if len(best_suit) >= 5:
         for sg in suits:
             if len(sg) < 5:
@@ -122,24 +138,25 @@ def proposal_data(hand, scorer):
             nat = tuple(sg[:5])
             out.append(nat)
             if len(sg) > 5:
-                fav_blue = tuple(sorted(
-                    sorted(sg, key=ops.__getitem__, reverse=True)[:5],
-                    key=CARD_ORDER_KEY.__getitem__,
-                ))
-                if fav_blue != nat:
-                    out.append(fav_blue)
-                fav_mult = tuple(sorted(
-                    sorted(sg, key=lambda c: (ops[c][1], ops[c][2], ops[c][0]), reverse=True)[:5],
-                    key=CARD_ORDER_KEY.__getitem__,
-                ))
-                if fav_mult != nat and fav_mult != fav_blue:
-                    out.append(fav_mult)
+                if profile is not None:
+                    fav_blue = tuple(sorted(
+                        sorted(sg, key=ops.__getitem__, reverse=True)[:5],
+                        key=CARD_ORDER_KEY.__getitem__,
+                    ))
+                    if fav_blue != nat:
+                        out.append(fav_blue)
+                    fav_mult = tuple(sorted(
+                        sorted(sg, key=mult_priority.__getitem__, reverse=True)[:5],
+                        key=CARD_ORDER_KEY.__getitem__,
+                    ))
+                    if fav_mult != nat and fav_mult != fav_blue:
+                        out.append(fav_mult)
                 suited_mask = 0
                 for c in sg:
                     suited_mask |= 1 << CARD_RANK[c]
-                for run in _runs(suited_mask, scorer.jump)[0][:3]:
+                for run in _runs(suited_mask, jump)[0][:3]:
                     out.append(_run_cards(sg, run))
-    runs, near = _runs(rank_mask, scorer.jump)
+    runs, near = _runs(rank_mask, jump)
     for run in runs[:3]:
         out.append(_run_cards(hand, run))
 
@@ -148,9 +165,7 @@ def proposal_data(hand, scorer):
             out.append(combo)
 
     # Kicker-augmented plays for 孤行之冠 / 稳定结构 / 弃子之冠.
-    if scorer.has_unused_knower and not scorer.radiate and n >= 3:
-        need_exact2 = '稳定结构' in scorer.owned_names
-        need_max_u = ('孤行之冠' in scorer.owned_names) or ('弃子之冠' in scorer.owned_names)
+    if (need_exact2 or need_max_u) and not radiate and n >= 3:
         # Single + 2 kickers (unused=2) / Single + 4 kickers (unused=4, max)
         single_core = (hand[0],)
         if need_exact2 and n >= 3:
@@ -174,14 +189,14 @@ def proposal_data(hand, scorer):
             add(_pick_kicker_codes(hand, t3, 2))
 
     # Radiate (辐射): every played card scores. Include the top five by contribution.
-    if scorer.radiate and n >= 5:
+    if radiate and n >= 5:
         # Rank cards by individual blue+red synergy (KQ, face, suit bonus, odd/even, val)
         scored_cards = sorted(
             range(n),
             key=lambda i: (
-                scorer.card_ops[hand[i]][1] > 1.0,
-                scorer.card_ops[hand[i]][2],
-                scorer.card_ops[hand[i]][0],
+                ops[hand[i]][1] > 1.0,
+                ops[hand[i]][2],
+                ops[hand[i]][0],
                 -i,
             ),
             reverse=True,
@@ -203,14 +218,30 @@ def proposal_data(hand, scorer):
             if len(p_set) + len(extras) <= 5:
                 add(tuple(hand[i] for i in sorted(p_set | set(extras))))
 
-    if scorer.radiate:
+    if radiate:
         add(hand[:5])
-    if scorer.has_unused_knower or scorer.radiate or len(best_suit) >= 5:
+    if need_exact2 or need_max_u or radiate or len(best_suit) >= 5:
         out = list(dict.fromkeys(c for c in out if len(c) != 5 or CARD_RANK[c[0]] != CARD_RANK[c[-1]]))
     data = tuple(out), tuple(best_suit), _run_cards(hand, near) if near else ()
-    if len(scorer.proposal_cache) < 8192:
-        scorer.proposal_cache[hand] = data
     return data
+
+
+_proposals = lru_cache(maxsize=16384)(_build_proposals)
+
+
+@lru_cache(maxsize=4096)
+def flush_chance(pool, outs, held, slots, turns):
+    """Hit five of one chosen suit by cycling off-suit cards without replacement."""
+    if held >= 5:
+        return 1.0
+    draw = min(5, slots - held, pool)
+    if turns <= 0 or draw <= 0 or held + min(outs, turns * draw) < 5:
+        return 0.0
+    return sum(
+        comb(outs, hit) * comb(pool - outs, draw - hit)
+        * flush_chance(pool - draw, outs - hit, held + hit, slots, turns - 1)
+        for hit in range(max(0, draw + outs - pool), min(draw, outs) + 1)
+    ) / comb(pool, draw)
 
 
 def remainder_potential(
@@ -477,6 +508,17 @@ def generate_discard_candidates(
             prev[0] += 10.0  # bonus for open-ended / double-gutshot / jump multi-out!
     for prio, keep in sorted(by_common.values(), key=lambda x: -x[0])[:3]:
         add_keep(keep, prio)
+
+    # Preserve a four-rank draw alongside a live flush when they overlap.
+    # Choose suited physical copies first, including duplicated ranks.
+    for suit, ids in by_suit.items():
+        if len(ids) not in (3, 4) or pool_s_cnt[suit] < 5 - len(ids):
+            continue
+        suited = {CARD_RANK[hand_codes[i]] for i in ids}
+        for prio, keep in by_common.values():
+            extra = [i for i in keep if CARD_RANK[hand_codes[i]] not in suited]
+            if len(extra) == 1 and len(ids) + 1 < n:
+                add_keep(ids + extra, prio + 5.0)
 
     # 7. Knower-specific cores (加冕 KQ, 人物, 奇数, 偶数)
     if scorer.has_kq_knower:

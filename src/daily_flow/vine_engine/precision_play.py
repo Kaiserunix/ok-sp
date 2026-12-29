@@ -1,4 +1,5 @@
 """Precision play solver (精算最优): exact endgame + adaptive 4D-growth CRN rollout."""
+from functools import lru_cache
 from math import comb
 import random
 import time
@@ -21,11 +22,12 @@ from .precision_core import (
 )
 from .precision_exact import (
     certified_multi_play_finish,
+    certified_redraw,
     exact_last_redraw,
+    growth_seconds,
     pick_one_play_win,
-    safe_growth_farm,
 )
-from .precision_moves import _run_cards, _runs, proposal_data, root_candidates
+from .precision_moves import _run_cards, _runs, flush_chance, proposal_data, root_candidates
 
 
 def paired_pvalue(b: int, c: int) -> float:
@@ -36,40 +38,34 @@ def paired_pvalue(b: int, c: int) -> float:
     return sum(comb(n, i) for i in range(b, n + 1)) / (1 << n)
 
 
-def _coin_weight(role, money, rounds_left: int) -> float:
-    """Marginal win-probability value of saving 1 extra play (= +1 coin)."""
+def _coin_seconds(role, money, rounds_left: int) -> float:
+    """Future time credit for one coin, independent of the time saved by the play itself."""
     if rounds_left <= 0:
         return 0.0
     econ = economy_for_role(role)
     if econ.remaining_play_income <= 0:
         return 0.0
-    v = 0.038 * min(1.0, rounds_left / 6.0)
+    v = 1.9 * min(1.0, rounds_left / 6.0)
     if money is None:
         return v
-    if econ.interest_enabled and money < 25:
+    if not econ.interest_enabled:
+        return v * (0.85 if money < 16 else (0.45 if money < 28 else 0.15))
+    if money < 25:
         bonus = 0.55 if (money + 1) % 5 == 0 else 0.22
         return v * (1.0 + bonus * min(rounds_left, 4) / 4.0)
     # Above interest cap: still slight spending value (not literally zero if low-mid round, smaller than below cap)
     return v * (0.25 if money < 35 else 0.10)
 
 
-def _growth_utility_scale(rounds_left: int) -> float:
-    """Win-probability units per 1 effective weighted permanent red gained."""
-    if rounds_left <= 0:
-        return 0.0
-    return 0.0028 * min(1.0, rounds_left / 6.0)
+def _time_credit(plays_left, disc_left, cards_selected, coin_seconds, growth, kuxiu_seconds,
+                 disc_coin_seconds=0.0):
+    """Seconds saved relative to spending every action. Charge clicks on both kinds."""
+    return ((9.5 + coin_seconds) * plays_left + (1.65 + disc_coin_seconds) * disc_left
+            - .70 * cards_selected + growth + (kuxiu_seconds if disc_left >= 3 else 0.0))
 
 
-def _kuxiu_utility(rounds_left: int) -> float:
-    """Win-probability units for triggering 苦修 (+0.3x permanent mult) by finishing with disc >= 3."""
-    if rounds_left <= 0:
-        return 0.0
-    return 0.095 * min(1.0, rounds_left / 6.0)
-
-
-def _choose_rollout_keep(hand, best_used, best_ht, scorer):
+def _choose_rollout_keep(hand, best_used, best_ht, scorer, suit, near):
     """Prefer live flush draws when the loadout makes one worth several ordinary plays."""
-    _, suit, near = proposal_data(hand, scorer)
     if len(suit) >= 4 and (len(best_used) < 4 or scorer.has_flush_knower):
         if len(suit) >= 5:
             mask = 0
@@ -108,6 +104,15 @@ def _drop_for_keep(hand, keep, max_drop=5):
     return tuple(_remove_cards_entity(hand, keep)[-max_drop:])
 
 
+@lru_cache(maxsize=96)
+def _trajectory_cache(proposal_key, names, post_ops, blue, red, total_levels, weights):
+    """Shared deterministic trajectories for repeated projections of the same loadout.
+
+    Only immutable result tuples are retained. Never store a scorer or a live deck.
+    """
+    return {}
+
+
 def rollout_from_state(
     hand: tuple[int, ...],
     deck: list[int],
@@ -124,6 +129,23 @@ def rollout_from_state(
     first_action: optional (kind, mask, score, gain) already evaluated at root.
     Returns: (won, plays_left, disc_left, total_grown, final_score).
     """
+    if first_action is not None:
+        return _rollout(hand, deck, plays, disc, need, scorer, growth_weights, initial_grown, first_action)[:5]
+    cache = _trajectory_cache(scorer.proposal_key, scorer.owned_names, scorer.post_ops,
+                              scorer.base_blue, scorer.base_red, scorer.total_levels, growth_weights)
+    key = (hand, tuple(deck), plays, disc, need, initial_grown)
+    result = cache.get(key)
+    if result is None:
+        result = _rollout(hand, deck, plays, disc, need, scorer, growth_weights, initial_grown, None)[:5]
+        if len(cache) < 128:
+            cache[key] = result
+    return result
+
+
+def _rollout(hand, deck, plays, disc, need, scorer, growth_weights, initial_grown, first_action,
+             root_keep=None, suit_pool=None, growth_credit=None):
+    """Also return the number of selected cards, including plays after pile exhaustion."""
+    clicks = 0
     p = plays
     d = disc
     gap = need
@@ -148,20 +170,21 @@ def rollout_from_state(
             if has_grows:
                 grown = add_growth(grown, gn)
             if gap <= 0:
-                return 1, p, d, grown, total_score
+                return 1, p, d, grown, total_score, mask.bit_count()
             if p <= 0:
-                return 0, 0, d, grown, total_score
+                return 0, 0, d, grown, total_score, mask.bit_count()
         else:
             d -= 1
-        kept = remove_by_mask(hand, mask)
-        q = min(mask.bit_count(), deck_len - offset)
+        kept = root_keep if root_keep is not None else remove_by_mask(hand, mask)
+        clicks = mask.bit_count()
+        q = min(clicks, deck_len)
         if q > 0:
             hand = sort_codes(kept + deck[offset:offset + q])
             offset += q
         else:
             hand = tuple(kept)
         if not hand:
-            return 0, p, d, grown, total_score
+            return 0, p, d, grown, total_score, clicks
 
     # Adaptive follow-up loop (strictly terminates in <= plays + disc steps)
     while p > 0 and gap > 0 and hand:
@@ -180,7 +203,7 @@ def rollout_from_state(
         win_combo = None
         win_pts = -1
         win_gain = ()
-        win_wg = -1.0
+        win_wg = 0.0
 
         for combo in props:
             pts, ht, used, gain = scorer.eval_codes(combo, is_last, d, grown)
@@ -188,8 +211,10 @@ def rollout_from_state(
                 # Root rollouts cap coverage at the target. Shop valuation uses
                 # uncapped points, so finish comparing winning proposals there.
                 if not has_grows and first_action is not None:
-                    return 1, p - 1, d, grown, total_score + pts
+                    return 1, p - 1, d, grown, total_score + pts, clicks + len(combo)
                 wg = scorer.weighted_growth(gain, growth_weights) if has_grows else 0.0
+                if growth_credit is not None:
+                    wg = growth_credit * wg - .70 * len(combo)
                 if win_combo is None or wg > win_wg or (wg == win_wg and pts > win_pts):
                     win_combo = combo
                     win_pts = pts
@@ -204,17 +229,18 @@ def rollout_from_state(
 
         # 1. Instant kill available -> execute growth-optimal win immediately!
         if win_combo is not None:
+            clicks += len(win_combo)
             total_score += win_pts
             p -= 1
             if has_grows:
                 grown = add_growth(grown, win_gain)
-            return 1, p, d, grown, total_score
+            return 1, p, d, grown, total_score, clicks
 
         pile_rem = deck_len - offset
         if is_last and (d <= 0 or pile_rem <= 0):
             if has_grows:
                 grown = add_growth(grown, best_gain)
-            return 0, 0, d, grown, total_score + best_pts
+            return 0, 0, d, grown, total_score + best_pts, clicks + len(best_combo)
 
         # If 最后一战 is owned and p > 1, save the strongest combo for the final 3x play!
         if has_ls and p > 1:
@@ -222,10 +248,12 @@ def rollout_from_state(
             last_pts = scorer.eval_codes(best_combo, True, d, grown)[0]
             if last_pts >= gap * 0.72:
                 # Play trash cards disjoint from best_used to dig / chip while preserving best_used for last play!
-                trash = _drop_for_keep(hand, best_used, max_drop=min(5, len(hand) - len(best_used)))
+                hold = best_combo if scorer.has_unused_knower else best_used
+                trash = _drop_for_keep(hand, hold)
                 if trash and (pile_rem or len(hand) - len(trash) >= p - 1):
                     t_pts, _, _, t_gain = scorer.eval_codes(trash, False, d, grown)
-                    if t_pts >= 0:
+                    if t_pts >= 0 and (pile_rem > 0 or p > 2 or last_pts + t_pts >= gap):
+                        clicks += len(trash)
                         if pile_rem and d > 0 and last_pts < gap and (not has_kuxiu or d > 3) and (
                             scorer.eval_codes(best_combo, True, d - 1, grown)[0] == last_pts
                         ):
@@ -251,7 +279,7 @@ def rollout_from_state(
         pace = gap / p
         if pile_rem and (is_last or best_pts < pace or
                          (d and scorer.has_flush_knower and len(suit) in (3, 4) and best_pts < pace * 1.25)):
-            keep = _choose_rollout_keep(hand, best_used, best_ht, scorer)
+            keep = _choose_rollout_keep(hand, best_used, best_ht, scorer, suit, near)
             drop = _drop_for_keep(hand, keep, min(5, pile_rem))
             if drop:
                 want_discard = bool(d)
@@ -265,11 +293,30 @@ def rollout_from_state(
                     upside = pace - best_pts
                     if scorer.has_flush_knower and keep == suit and len(suit) in (3, 4):
                         projected = scorer.flush_value[d - 1]
-                        chance = (1 - .75 ** len(drop) if len(suit) == 4 else
-                                  1 - .75 ** len(drop) - len(drop) * .25 * .75 ** (len(drop) - 1))
+                        if suit_pool:
+                            # Only the sampled prefix is visible at this decision.
+                            # Unknown masked cards belong to the population, not the draw count.
+                            population, counts = suit_pool
+                            suit_id = scorer.suits[suit[0]]
+                            outs = counts[suit_id]
+                            for j in range(offset):
+                                outs -= scorer.suits[deck[j]] == suit_id
+                            chance = flush_chance(population - offset, outs, len(suit),
+                                                  len(suit) + len(drop), 1)
+                        else:
+                            # Standalone shop projections lack a known pool.
+                            chance = (1 - .75 ** len(drop) if len(suit) == 4 else
+                                      1 - .75 ** len(drop) - len(drop) * .25 * .75 ** (len(drop) - 1))
                         upside += chance * max(0, min(gap, projected) - best_pts)
                     want_discard = upside > loss * (p - 1) + (pace * .25 if has_kuxiu and d == 3 else 0)
+                    if want_discard and has_thrift and keep == suit and p >= 2:
+                        # Bank a strong off-suit pair while drawing the same
+                        # cards. Preserving thrift raises all subsequent scores.
+                        cycle = scorer.eval_codes(drop, False, d, grown)[0]
+                        if cycle >= .5 * pace and cycle >= .8 * best_pts:
+                            want_discard = False
                 if want_discard:
+                    clicks += len(drop)
                     d -= 1
                     kept = _remove_cards_entity(hand, drop)
                     q = len(drop)
@@ -285,6 +332,7 @@ def rollout_from_state(
                     if pts >= 0:
                         best_combo, best_pts, best_gain = drop, pts, gain
 
+        clicks += len(best_combo)
         gap -= best_pts
         total_score += best_pts
         p -= 1
@@ -295,7 +343,7 @@ def rollout_from_state(
         hand = sort_codes(kept + deck[offset:offset + q]) if q else tuple(kept)
         offset += q
 
-    return (1 if gap <= 0 else 0), p, d, grown, total_score
+    return (1 if gap <= 0 else 0), p, d, grown, total_score, clicks
 
 
 def choose(
@@ -318,8 +366,6 @@ def choose(
     masked_count = int(st.get('masked_count', 0))
     money = st.get('money')
     _, _, rounds_left = parse_round(st.get('cur_round'))
-    econ = economy_for_role(role)
-
     hand_codes = encode_cards(cards)
     if not hand_codes or not 1 <= plays <= 4 or not 0 <= disc <= 4 or need < 1:
         raise ValueError('Invalid hand, plays, discards or target')
@@ -357,15 +403,9 @@ def choose(
     root_moves = solve_root_moves(hand_codes, scorer, plays == 1, disc)
     best_move = root_moves[0]
 
-    # 2. Check 1-play instant win (growth-optimal!) + optional certified safe growth farming
+    # 2. Bank a certain win. Even zero-income roles pay for an extra play.
     one_win = pick_one_play_win(root_moves, need, scorer, growth_weights, rounds_left)
     if one_win is not None:
-        farm = safe_growth_farm(
-            hand_codes, root_moves, one_win, need, plays, disc, available,
-            scorer, growth_weights, rounds_left, econ, money,
-        )
-        if farm is not None:
-            return finish_return(0, farm.mask, farm.mode, farm.proof_status, 1.0)
         return finish_return(0, one_win.mask, 'one_play_win', 'EXACT', 1.0)
 
     # 3. Last play and no possible redraw.
@@ -396,6 +436,10 @@ def choose(
         dec = exact_last_redraw(hand_codes, root_moves, pool_info.cards, available, need, scorer, rng)
         return finish_return(dec.kind, dec.mask, dec.mode, dec.proof_status, dec.est_win_rate, cand_cnt=dec.nodes)
 
+    econ = economy_for_role(role)
+    coin_w = _coin_seconds(role, money, rounds_left)
+    disc_coin_w = coin_w * econ.remaining_discard_income
+
     # 6. Multi-play in-hand certified finish (BEFORE MC! Covers 最后一战 + 4D growth + min-plays-first!)
     if plays >= 2:
         cert = certified_multi_play_finish(
@@ -403,6 +447,17 @@ def choose(
             rounds_left, pile_empty=False, max_nodes=35000,
         )
         if cert is not None:
+            # Even a five-card discard plus five-card kill costs less
+            # than two singles. Preserve valuable guaranteed growth.
+            if (disc and pool_info.consistent and not scorer.active_grows
+                    and not (scorer.has_kuxiu and disc == 3 and rounds_left)):
+                backup_cards = cert.cards if cert.mode == 'multi_play_finish_2' else 0
+                redraw = certified_redraw(
+                    hand_codes, pool_info.cards, available, plays, disc, need, scorer, best_move,
+                    backup_cards=backup_cards, disc_coin_s=disc_coin_w,
+                )
+                if redraw:
+                    return finish_return(1, redraw, 'certified_redraw', 'CERTIFIED')
             return finish_return(0, cert.mask, cert.mode, cert.proof_status, 1.0)
 
     # 7. Include both play and discard representatives.
@@ -416,10 +471,13 @@ def choose(
         k0, m0, _ = actions[0]
         return finish_return(k0, m0, 'single_action', 'ESTIMATED', 0.0, cand_cnt=1)
 
+    scorer.proposal_cache = {}
+
     # 8. 3-Stage CRN Paired Successive Halving with strict survival guard & dynamic economy
-    coin_w = _coin_weight(role, money, rounds_left)
-    grow_w = _growth_utility_scale(rounds_left)
-    kuxiu_w = _kuxiu_utility(rounds_left) if scorer.has_kuxiu else 0.0
+    # Dinkelbach lambda + T_restart (~500s per clear): balances real speed vs survival.
+    win_seconds = 500.0
+    grow_w = growth_seconds(rounds_left)
+    kuxiu_w = 12.0 * min(1.0, rounds_left / 6.0) if scorer.has_kuxiu else 0.0
 
     draw_len = min(available, len(pool_info.cards), 5 * (plays + disc - 1))
     # Deterministic compute budget purely from state complexity (no wall-clock drift when deadline_ms is None).
@@ -444,6 +502,7 @@ def choose(
         else:
             act_tuples.append((1, mask, 0, ()))
 
+    root_keeps = [remove_by_mask(hand_codes, m) for _, m, _ in actions]
     m_cnt = len(actions)
     active = list(range(m_cnt))
     finalist_pair = None
@@ -458,24 +517,33 @@ def choose(
     deadline_hit = False
 
     pool_list = list(pool_info.cards)
+    suit_pool = None
+    if scorer.has_flush_knower:
+        suits = [scorer.suits[c] for c in pool_list]
+        suit_pool = (len(suits), tuple(suits.count(i) for i in range(4)))
 
     # Couple equivalent flush draws across suits: a common random index
     # falls into the most-retained suit first. Every ordering is a permutation
     # of the physical pool, chosen before seeing any sampled deck.
     aligned = []
-    # Keep physical card alignment for 最后一战: rank combinations saved
-    # for its multiplier can be worth as much as a flush.
     if not disc and scorer.has_flush_knower and not scorer.alliance and not scorer.has_last_stand:
         groups = [[] for _ in range(4)]
         for c in pool_list:
             groups[scorer.suits[c]].append(c)
-        for _, mask, _ in actions:
+        for kept in root_keeps:
             count = [0] * 4
-            for card in remove_by_mask(hand_codes, mask):
+            for card in kept:
                 count[scorer.suits[card]] += 1
             order = sorted(range(4), key=lambda s: (count[s], len(groups[s])), reverse=True)
             aligned.append([c for s in order for c in groups[s]])
         pool_list = list(range(len(pool_list)))
+
+    def utility(i):
+        # Avoid optimizing the speed of a forced loss on sparse samples.
+        if not wins[i]:
+            return False, cov_sum[i], 0.0, -i
+        return True, wins[i] * win_seconds + sec_sum[i], cov_sum[i], -i
+
     for stage_idx, (batch_n, keep_k) in enumerate(stages):
         batch_done = 0
         for _ in range(batch_n):
@@ -484,10 +552,10 @@ def choose(
                 break
             deck = rng.sample(pool_list, draw_len)
             for ai in active:
-                w, p_rem, d_rem, tot_g, f_sc = rollout_from_state(
+                w, p_rem, d_rem, tot_g, f_sc, clicks = _rollout(
                     hand_codes, [aligned[ai][j] for j in deck] if aligned else deck,
                     plays, disc, need, scorer, growth_weights,
-                    first_action=act_tuples[ai],
+                    (), act_tuples[ai], root_keeps[ai], suit_pool, grow_w,
                 )
                 if finalist_pair:
                     if ai == finalist_pair[0]:
@@ -498,13 +566,10 @@ def choose(
                         validation_n += 1
                 wins[ai] += w
                 cov_sum[ai] += min(f_sc, need) / need
-                if w:
-                    u2 = coin_w * p_rem
-                    if grow_w and tot_g:
-                        u2 += grow_w * scorer.weighted_growth(tot_g, growth_weights)
-                    if kuxiu_w and d_rem >= 3:
-                        u2 += kuxiu_w
-                    sec_sum[ai] += u2
+                growth = grow_w * scorer.weighted_growth(tot_g, growth_weights) if w and tot_g else 0.0
+                sec_sum[ai] += _time_credit(p_rem, d_rem, clicks, coin_w if w else 0.0,
+                                            growth, kuxiu_w if w else 0.0,
+                                            disc_coin_w if w else 0.0)
             batch_done += 1
         if not deadline_hit and deadline_ms is not None and (time.perf_counter() - t_start) * 1000.0 >= deadline_ms:
             deadline_hit = True
@@ -512,22 +577,25 @@ def choose(
             break
         total_n += batch_done
         if stage_idx == 0:
-            active.sort(key=lambda i: (wins[i], sec_sum[i], cov_sum[i], -i), reverse=True)
+            active.sort(key=utility, reverse=True)
             completed_winner = active[0]
             completed_wins = wins[completed_winner]
             completed_n = total_n
             active = active[:keep_k]
         elif stage_idx == 1:
-            leader = max(active, key=lambda i: (wins[i], sec_sum[i], cov_sum[i], -i))
-            contender = max((i for i in active if i != leader),
-                            key=lambda i: (wins[i] + sec_sum[i], cov_sum[i], -i))
+            leader = max(active, key=utility)
+            surv_champ = max(active, key=lambda i: (wins[i], sec_sum[i], cov_sum[i], -i))
+            if surv_champ != leader:
+                contender = surv_champ
+            else:
+                contender = max((i for i in active if i != leader), key=utility)
             completed_winner = leader
             completed_wins = wins[leader]
             completed_n = total_n
             finalist_pair = (leader, contender)
             active = list(finalist_pair)
         else:
-            completed_winner = max(active, key=lambda i: (wins[i], sec_sum[i], cov_sum[i], -i))
+            completed_winner = max(active, key=utility)
             completed_wins = wins[completed_winner]
             completed_n = total_n
         if len(active) <= 1:
@@ -542,13 +610,13 @@ def choose(
         sample_out = completed_n
         b_diag = c_diag = validation_n = 0
     else:
-        chosen_ai = max(active, key=lambda i: (wins[i], sec_sum[i], cov_sum[i], -i))
+        chosen_ai = max(active, key=utility)
+        # Keep the independent holdout as a survival veto.
         if finalist_pair and validation_n == stages[-1][0]:
             leader, contender = finalist_pair
-            if (wins[leader] - wins[contender] <= .015 * total_n
-                    and b_diag - c_diag <= .015 * validation_n
-                    and paired_pvalue(b_diag, c_diag) > .05
-                    and wins[contender] + sec_sum[contender] > wins[leader] + sec_sum[leader]):
+            if b_diag > c_diag and paired_pvalue(b_diag, c_diag) <= .05:
+                chosen_ai = leader
+            elif c_diag > b_diag and paired_pvalue(c_diag, b_diag) <= .05:
                 chosen_ai = contender
         win_rate = wins[chosen_ai] / total_n if total_n else 0.0
         sample_out = total_n

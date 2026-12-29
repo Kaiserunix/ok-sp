@@ -1,4 +1,5 @@
-"""Exact endgame solver (1-play kill, safe growth farming, multi-play DP, 1-draw redraw)."""
+"""Exact endgame solver (1-play kill, multi-play DP, 1-draw redraw)."""
+from collections import Counter
 from dataclasses import dataclass
 from itertools import combinations, product
 import math
@@ -10,10 +11,10 @@ from .precision_core import (
     JUMP_STRAIGHT_MASKS_LIST,
     STRAIGHT_MASKS_LIST,
     CompiledScorer,
-    EconomyRules,
     RootMove,
     add_growth,
     remove_by_mask,
+    solve_root_moves,
     sort_codes,
 )
 from .precision_moves import fast_proposals, generate_discard_candidates
@@ -23,11 +24,12 @@ from .precision_moves import fast_proposals, generate_discard_candidates
 class ExactDecision:
     kind: int           # 0 = PLAY, 1 = DISCARD
     mask: int
-    mode: str           # e.g. 'one_play_win', 'safe_growth_farm', 'multi_play_finish', 'exact_redraw'
+    mode: str           # e.g. 'one_play_win', 'multi_play_finish', 'exact_redraw'
     proof_status: str   # 'EXACT', 'CERTIFIED', 'ESTIMATED'
     est_win_rate: float = 1.0
     nodes: int = 0
     best_move: RootMove | None = None
+    cards: int = 0
 
 
 def pick_one_play_win(
@@ -37,123 +39,24 @@ def pick_one_play_win(
     growth_weights: tuple[float, ...],
     rounds_left: int,
 ) -> RootMove | None:
-    """Among all 1-play winning moves (score >= need), maximize permanent growth then score."""
-    winners = [m for m in root_moves if m.score >= need]
-    if not winners:
+    """Trade only surplus clicks for growth. Excess points carry no value."""
+    if not root_moves or root_moves[0].score < need:
         return None
+    winners = (m for m in root_moves if m.score >= need)
     if rounds_left > 0 and scorer.active_grows:
-        return max(
-            winners,
-            key=lambda m: (
-                scorer.weighted_growth(m.gain, growth_weights),
-                scorer.raw_red_gain(m.gain),
-                m.score,
-                -m.size,
-                -m.mask,
-            ),
-        )
-    return max(winners, key=lambda m: (m.score, -m.size, -m.mask))
+        # Discount late growth. At full value +4 red pays for one extra
+        # card, +8 for two, and a stacked trigger can justify all four.
+        seconds = growth_seconds(rounds_left)
+        return max(winners, key=lambda m: (
+            seconds * scorer.weighted_growth(m.gain, growth_weights) - .70 * m.size,
+            -m.size, scorer.raw_red_gain(m.gain), m.score, -m.mask,
+        ))
+    return max(winners, key=lambda m: (-m.size, m.score, -m.mask))
 
 
-def safe_growth_farm(
-    hand_codes: tuple[int, ...],
-    root_moves: list[RootMove],
-    one_win: RootMove,
-    need: int,
-    plays: int,
-    disc: int,
-    available: int,
-    scorer: CompiledScorer,
-    growth_weights: tuple[float, ...],
-    rounds_left: int,
-    econ: EconomyRules,
-    money: int | None,
-) -> ExactDecision | None:
-    """Optionally farm 1 extra guaranteed-safe play for significantly higher permanent growth.
-
-    Strict invariants:
-    1. plays >= 2, rounds_left > 0, active growth knowers exist.
-    2. First play A satisfies F(A) < need - 1 (cannot accidentally end round or hit exact tie).
-    3. Disjoint visible-card follow-up B (A & B == 0) satisfies F(A) + F(B; G+Δ(A), plays-1, d) >= need.
-    4. Economic rule: only allowed when leftover play costs 0 coins (Role 4 边沁) OR
-       (money >= 25 interest cap and extra permanent red >= 12 and rounds_left >= 3).
-    5. Never creates an empty hand on pile == 0.
-    """
-    if (plays < 2 or rounds_left <= 0 or not scorer.active_grows or len(hand_codes) < 2
-            or hand_codes != sort_codes(hand_codes)):
-        # Don't promise a disjoint follow-up if the next sort could reorder slot effects.
-        return None
-    free_play = econ.remaining_play_income == 0
-    if not free_play:
-        if type(money) is not int or money < 25 or rounds_left < 3:
-            return None
-
-    base_wg = scorer.weighted_growth(one_win.gain, growth_weights)
-    base_raw = scorer.raw_red_gain(one_win.gain)
-    min_extra_raw = 4 if free_play else 12
-    min_extra_wg = 4.0 if free_play else 14.0
-
-    # Candidate first plays: must not end the round or tie target (strictly < need - 1), must have positive growth
-    first_cands = [
-        m for m in root_moves
-        if m.score < need - 1 and scorer.raw_red_gain(m.gain) > 0
-        and m.size < len(hand_codes)
-    ]
-    if not first_cands:
-        return None
-
-    # Sort first candidates by highest growth first
-    first_cands.sort(
-        key=lambda m: (scorer.weighted_growth(m.gain, growth_weights), scorer.raw_red_gain(m.gain), m.score),
-        reverse=True,
-    )
-    second_last = (plays - 1) == 1
-
-    # Group by gain signature to reuse second-play evaluations
-    b_tables = {}
-    best_farm = None
-    best_key = (base_wg + min_extra_wg, base_raw + min_extra_raw, -1)
-
-    for a in first_cands:
-        rem_gap = need - a.score
-        gsig = a.gain
-        table = b_tables.get(gsig)
-        if table is None:
-            rows = []
-            for b in root_moves:
-                b_sc, _, _, b_gain = scorer.eval_codes(b.codes, second_last, disc, gsig)
-                if b_sc > 0:
-                    rows.append((scorer.weighted_growth(b_gain, growth_weights),
-                                 scorer.raw_red_gain(b_gain), b_sc, b.mask, b_gain))
-            rows.sort(reverse=True)
-            b_tables[gsig] = rows
-            table = rows
-
-        for _, _, b_sc, b_mask, b_gain in table:
-            if b_sc < rem_gap or a.mask & b_mask:
-                continue
-            tot_gain = add_growth(a.gain, b_gain)
-            wg = scorer.weighted_growth(tot_gain, growth_weights)
-            raw = scorer.raw_red_gain(tot_gain)
-            if raw - base_raw >= min_extra_raw and wg - base_wg >= min_extra_wg:
-                cand_key = (wg, raw, a.score + b_sc)
-                if cand_key > best_key:
-                    best_key = cand_key
-                    best_farm = a
-                # B rows are ordered by the same objective as the combined gain.
-                break
-
-    if best_farm is None:
-        return None
-    return ExactDecision(
-        kind=0,
-        mask=best_farm.mask,
-        mode='safe_growth_farm',
-        proof_status='CERTIFIED',
-        est_win_rate=1.0,
-        nodes=len(first_cands),
-        best_move=best_farm,
-    )
+def growth_seconds(rounds_left: int) -> float:
+    """Conservative future time credit per weighted point of permanent red."""
+    return .24 * min(1.0, rounds_left / 6.0)
 
 
 def certified_multi_play_finish(
@@ -171,7 +74,7 @@ def certified_multi_play_finish(
     """Iterative-deepening certified multi-play in-hand finish (2..plays hands).
 
     - Tracks ALL 4 growth knowers + 最后一战 + discards accurately.
-    - Prefer fewer plays. At depth two break ties by permanent growth, then score.
+    - Prefer fewer plays. At depth two charge clicks on both plays against permanent growth.
     - For depth==3..4 uses memoized DFS with optimistic upper bound pruning.
     """
     if plays < 2 or not root_moves or max_nodes <= 0 or len(hand_codes) < 2:
@@ -197,7 +100,8 @@ def certified_multi_play_finish(
     # --- Depth 2 fast path ---
     b_tables = {}
     second_last = (plays == 2)
-    best_d2 = None  # (wg, raw, total_score, -a.mask, a_move)
+    best_d2 = None
+    credit = growth_seconds(rounds_left)
 
     for a in root_moves:
         if a.score + second_ceiling < need:
@@ -232,11 +136,12 @@ def certified_multi_play_finish(
             tot_g = add_growth(a.gain, b_gain)
             wg = scorer.weighted_growth(tot_g, growth_weights) if rounds_left > 0 else 0.0
             raw = scorer.raw_red_gain(tot_g) if rounds_left > 0 else 0
-            key = (wg, raw, a.score + b_sc, -a.mask)
-            if best_d2 is None or key > best_d2[:4]:
-                best_d2 = (*key, a)
-            # If no growth knowers or final round, highest-score disjoint B for this A is already found
-            if not scorer.active_grows or rounds_left <= 0:
+            size = a.size + b_mask.bit_count()
+            key = (credit * wg - .70 * size, -a.size, raw, a.score + b_sc, -a.mask)
+            if best_d2 is None or key > best_d2[:-2]:
+                best_d2 = (*key, size, a)
+            # A one-card finish already minimizes clicks for this prefix.
+            if size == a.size + 1 and (not credit or not scorer.active_grows):
                 break
         if nodes >= max_nodes:
             break
@@ -244,12 +149,13 @@ def certified_multi_play_finish(
     if best_d2 is not None:
         return ExactDecision(
             kind=0,
-            mask=best_d2[4].mask,
+            mask=best_d2[-1].mask,
             mode='multi_play_finish_2',
             proof_status='CERTIFIED',
             est_win_rate=1.0,
             nodes=nodes,
-            best_move=best_d2[4],
+            best_move=best_d2[-1],
+            cards=best_d2[-2],
         )
 
     if plays < 3 or len(hand_codes) < 3 or nodes >= max_nodes:
@@ -331,6 +237,101 @@ def certified_multi_play_finish(
             break
 
     return None
+
+
+def certified_redraw(hand, pool, available, plays, disc, need, scorer, best,
+                     backup_cards: int = 0, disc_coin_s: float = 0.0):
+    """Can a cheaper discard guarantee a win before spending a second play?
+
+    1. 100%-1-play-win redraw: fewer than k misses certifies every k-card draw.
+    2. Guaranteed-backup redraw: if the kept cards alone still certify a 2-play
+       finish at disc - 1, compare expected wall-clock time across 1..4 discards
+       using exact single-out hypergeometric probability (strictly conservative).
+    """
+    pool_counts = Counter(pool)
+    pool_n = len(pool)
+    candidates = generate_discard_candidates(hand, pool, available, scorer, best, limit=6)
+    for mask in sorted(candidates, key=int.bit_count):
+        k = mask.bit_count()
+        kept = remove_by_mask(hand, mask)
+        if k == pool_n:
+            after = sort_codes(kept + list(pool))
+            if any(scorer.eval_codes(c, False, disc - 1)[0] >= need for c in fast_proposals(after, scorer)):
+                return mask
+        misses = 0
+        for card, cnt in pool_counts.items():
+            after = sort_codes(kept + [card])
+            if not any(scorer.eval_codes(c, False, disc - 1)[0] >= need
+                       for c in fast_proposals(after, scorer)):
+                misses += cnt
+                if misses >= k:
+                    break
+        else:
+            return mask
+
+    # Guaranteed 2-play backup redraw (zero risk, strictly lower expected time).
+    if backup_cards <= 0 or available < 1 or pool_n < 1 or len(hand) < 5:
+        return None
+    n = len(hand)
+    max_k = min(4, available, pool_n, n - 2)
+    by_suit = {}
+    for i, c in enumerate(hand):
+        by_suit.setdefault(scorer.suits[c], []).append(i)
+    backup_masks = set()
+    for s, idxs in by_suit.items():
+        if len(idxs) >= 4:
+            keep4 = set(idxs[:4])
+            off = [i for i in range(n - 1, -1, -1) if i not in keep4]
+            for k in range(1, min(max_k, len(off)) + 1):
+                dm = 0
+                for i in off[:k]:
+                    dm |= 1 << i
+                backup_masks.add(dm)
+    for dm in candidates:
+        k = dm.bit_count()
+        if 1 <= k <= max_k:
+            backup_masks.add(dm)
+
+    best_saved = 0.25
+    best_mask = None
+    old_time = 19.0 + 0.70 * backup_cards
+    for dm in sorted(backup_masks, key=lambda m: (m.bit_count(), m)):
+        k = dm.bit_count()
+        kept = tuple(remove_by_mask(hand, dm))
+        if len(kept) < 2:
+            continue
+        kept_roots = solve_root_moves(kept, scorer, False, disc - 1)
+        backup = certified_multi_play_finish(
+            kept, kept_roots, need, plays, disc - 1, scorer, (), 0,
+            pile_empty=False, max_nodes=4000,
+        )
+        if backup is None or backup.mode != 'multi_play_finish_2':
+            continue
+        outs = 0
+        hit_cards_sum = 0
+        for card, cnt in pool_counts.items():
+            after = sort_codes(list(kept) + [card])
+            min_hit = 6
+            for combo in fast_proposals(after, scorer):
+                if len(combo) < min_hit and scorer.eval_codes(combo, False, disc - 1)[0] >= need:
+                    min_hit = len(combo)
+            if min_hit <= 5:
+                outs += cnt
+                hit_cards_sum += cnt * min_hit
+        if outs <= 0:
+            continue
+        if k > pool_n - outs:
+            q = 1.0
+        else:
+            q = 1.0 - math.comb(pool_n - outs, k) / math.comb(pool_n, k)
+        avg_hit = hit_cards_sum / outs
+        backup_time = 19.0 + 0.70 * backup.cards
+        new_time = (1.65 + 0.70 * k + disc_coin_s) + q * (9.5 + 0.70 * avg_hit) + (1.0 - q) * backup_time
+        saved = old_time - new_time
+        if saved > best_saved:
+            best_saved = saved
+            best_mask = dm
+    return best_mask
 
 
 def _scoring_subsets(entities, scorer, max_q):
