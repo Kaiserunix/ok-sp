@@ -216,15 +216,66 @@ class EstateAssistRun(PageSession):
         done = self.wait(report, .5) or self.submit(
             'assist_claim', ESTATE, '协助奖励已领取', ui.ICON, lambda frame: ui.finished(frame, task),
             lambda: self.wait(report, 15, '点了协助图标，没看到协助报告'))
-        done = self.wait(report, 5) or done     # 几处一起完成时，后面的行可能晚一点才出来
+
+        def complete_report(frame):
+            rows = report(frame)
+            return rows if rows and len(rows) >= len(done) and not any(row.has_unread_row for row in rows) else ()
+
+        stable = self.wait(complete_report, 5)  # 几处一起完成时，后面的行可能晚一点才出来；不得回退旧快照或接受行数缩减
+        if stable:
+            done = stable
         self.claimed = f'已领取{"、".join(row.name for row in done)}'
         self.wait(lambda frame: ui.again(frame, task), 5, '协助报告上没认出「一键协助」，没有让原来的人接着去')
         missing = '点了「一键协助」，没看到原来的人开始计时，没有再点'
 
+        confirmed, duplicated = done, set()
+
         def ready(frame):
+            nonlocal confirmed, duplicated
+            if not stable:
+                return False
             now = report(frame)
-            return (len(now) == len(done) and all(ui.same_team(one.faces, other.faces) for one, other in zip(now, done))
-                    and ui.again(frame, task))
+            if (len(now) != len(done) or not ui.again(frame, task)
+                    or any(one.has_unread_row or other.has_unread_row for one, other in zip(now, done))
+                    or not all(ui.same_team(one.faces, other.faces) for one, other in zip(now, done))):
+                return False
+            # 地点证据须在初次报告与提交前复读中均成立：地名需两次一致且各自唯一，奖励需两次吻合。
+            # 奖励和头像仍以稳定读出的初次报告为基准，避免提交前单帧微偏与总览反向叠加。
+            candidate = tuple(
+                ui.Done(
+                    other.name if (one.exact_name and other.exact_name
+                                   and ui.same_name(one.name, other.name)
+                                   and ui.unique_name(one.name, now)
+                                   and ui.unique_name(other.name, done)) else '',
+                    other.reward if ui.same_reward(one, other) else None,
+                    other.faces,
+                    has_unread_row=other.has_unread_row or one.has_unread_row,
+                    other_report_names=other.other_report_names + one.other_report_names,
+                    conflict_rewards=tuple(patch for patch in (other.reward, one.reward) if patch is not None),
+                    other_report_rewards=other.other_report_rewards + one.other_report_rewards,
+                    other_report_faces=other.other_report_faces + one.other_report_faces,
+                )
+                for one, other in zip(now, done)
+            )
+            if not all(item.name or item.reward is not None for item in candidate):
+                return False
+            # 任一行奖励复读不一致且与另一报告行（含头像漏读行）的奖励吻合时，说明跨行奖励冲突，直接拒绝点击。
+            if any(
+                item.reward is None and (
+                    any(i != j and ui.matches_any_reward(patch, other) for j, other in enumerate(candidate))
+                    or ui.reward_claimed_by_other(ui.Row('', '', False, (0, 0), patch), item)
+                )
+                for i, item in enumerate(candidate)
+                for patch in item.conflict_rewards
+            ):
+                return False
+            confirmed = candidate
+            duplicated = {
+                i for i, (one, other) in enumerate(zip(now, done))
+                if ui.same_name(one.name, other.name)
+                and not (ui.unique_name(one.name, now) and ui.unique_name(other.name, done))
+            }
+            return True
 
         started, previous = None, None
 
@@ -248,17 +299,65 @@ class EstateAssistRun(PageSession):
             if not view:
                 trace('未读到总览次数和地产行')
                 return None
-            matched = [ui.running(view, row) for row in done]
+            matched, unique = ui.match_running(view, confirmed)
+            by_reward = sum(source == '奖励' for _, source in matched.values())
+            by_name = len(matched) - by_reward
             rows = '、'.join(row.state for row in view.rows)
-            detail = f'总览 {view.count}，逐行 {rows}，报告 {len(done)} 处，奖励和头像均吻合 {sum(matched)} 处'
-            if not all(matched):
+            summary = (
+                f'地点和头像均吻合 {len(matched)} 处（奖励 {by_reward}，地名 {by_name}）'
+                if by_name else f'奖励和头像均吻合 {len(matched)} 处'
+            )
+            detail = f'总览 {view.count}，逐行 {rows}，报告 {len(confirmed)} 处，{summary}'
+            if len(matched) != len(confirmed):
                 active = [row for row in view.rows if row.state == ui.RUNNING]
-                for i, (item, ok) in enumerate(zip(done, matched), 1):
-                    if not ok:
-                        reward = any(ui.alike(row.reward, item.reward) for row in active)
-                        detail += f'；报告第{i}处' + ('奖励吻合、头像不符' if reward else '未找到计时且奖励吻合的行')
+                for i, item in enumerate(confirmed):
+                    if i in matched:
+                        continue
+                    named = [row for row in active if item.exact_name and ui.same_name(row.name, item.name)]
+                    allow_name = ui.can_match_by_name(view, item, confirmed)
+                    if any(ui.running_evidence(
+                        row, item, allow_name=allow_name,
+                        reward_claimed=ui.reward_claimed_by_other(row, item, confirmed, i),
+                    ) for row in view.rows):
+                        why = '吻合的总览行已与其他报告行配对'
+                    elif any(ui.same_reward(row, item) for row in active):
+                        why = '奖励吻合、头像不符'
+                    elif i in duplicated:
+                        why = '地名重复，无法按地名唯一核对'
+                    elif named:
+                        if not (ui.unique_name(item.name, view.rows) and ui.unique_name(item.name, confirmed)):
+                            why = '地名重复，无法按地名唯一核对'
+                        elif ui.has_reward_conflict(view, item):
+                            why = '奖励与地名指向不同行，未按地名兜底'
+                        elif all(ui.reward_claimed_by_other(row, item, confirmed, i) for row in named):
+                            why = '总览行奖励已对应其他报告，未按地名兜底'
+                        else:
+                            seen_faces = '/'.join(str(len(row.faces or ())) for row in named)
+                            why = f'地名吻合、头像不符（报告{len(item.faces or ())}人/总览{seen_faces}人）'
+                    elif any(ui.same_team(row.faces, item.faces) for row in active):
+                        why = '头像吻合、地名与奖励均不符'
+                    else:
+                        why = '未找到计时且地名或奖励吻合的行'
+                    detail += f'；报告第{i + 1}处{why}'
+                trace(detail)
+                return None
+            if not unique:
+                trace(f'{detail}；存在多个等价配对，无法唯一确认')
+                return None
+            timed_rows = max(sum(row.timed for row in view.rows), view.timed_rows or 0)
+            if view.count.busy < max(len(confirmed), timed_rows):
+                reason = '进行中次数少于报告处数' if view.count.busy < len(confirmed) else '进行中次数少于总览计时行数'
+                trace(f'{detail}；{reason}')
+                return None
+            if view.timed_rows is not None and view.timed_rows > sum(row.timed for row in view.rows):
+                trace(f'{detail}；总览存在地名漏读的计时行，无法完整核对')
+                return None
+            if ui.has_unverified_report_row(view, confirmed):
+                trace(f'{detail}；报告存在头像漏读的地产行，无法完整核验')
+                return None
             trace(detail)
-            return view if all(matched) else None
+            # Row 的相等判断不含图片，两帧还要确认每支队伍对应的总览行没有变化。
+            return view, tuple(matched[i][0] for i in range(len(confirmed)))
 
         def receipt():
             nonlocal started
@@ -273,7 +372,7 @@ class EstateAssistRun(PageSession):
                 trace(f'未连续核对成功，最后读数：{previous}')
                 raise
             trace('已连续确认原队伍计时')
-            return result
+            return result[0] if result else None
         view = self.submit('assist_again', ui.REPORT, '原来的人接着去协助', ui.AGAIN, ready, receipt)
         self.claimed += '，原来的人接着去了'
         return view
