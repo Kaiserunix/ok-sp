@@ -73,8 +73,9 @@ class PageRun(PageSession):
     def _loading(self):
         return Loading(self.task, monotonic)
 
-    def wait(self, check, seconds, missing=None, *, loader=None):
+    def wait(self, check, seconds, missing=None, *, loader=None, same=None):
         """连续两帧结果相同才算数，读得再慢也至少看两帧。超时返回 None；给了 missing 就抛出。
+        默认按 == 比较。传入 same(当前结果, 上帧结果) 时只比较连续两个真值，匹配后返回当前结果。
         中途等窗口恢复的次数合起来算，窗口反复失焦也不会一直等下去。"""
         self.reading.clear()
         loader = loader or self._loading()
@@ -91,8 +92,10 @@ class PageRun(PageSession):
             if self.gate.resumed:
                 previous, seen = None, 0
             value, seen = check(frame), seen + 1
-            if value and value == previous:
-                return value
+            if value:
+                stable = value == previous if same is None else bool(previous) and same(value, previous)
+                if stable:
+                    return value
             previous = value
             self.task.sleep(.1)
         if missing:
