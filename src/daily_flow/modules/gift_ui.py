@@ -271,6 +271,8 @@ def _same_person(shown, name):
     """核对弹窗里的人名：允许名单内前置单字粘连或 3 字及以上生僻字同位单字误差，绝不放过短名错字、数字、否定词、换位/倒序或串名。"""
     if not shown or any(ch.isdigit() or _is_foreign_num(ch) for ch in shown):
         return False
+    if plain(shown) != shown:  # plain 会去掉名单里的顿号，「甲、阿芙」就成了前面粘着一个字的「阿芙」
+        return False
     shown, target = plain(shown), plain(name)
     if not shown or not target:
         return False
@@ -363,17 +365,16 @@ def cards(frame):
 def gift_page(frame, task):
     if find(frame, task, TITLE_AREA, '赠送礼物') is None:
         return None
-    today_words = [text for text, _ in sorted(read(frame, task, TODAY_AREA), key=lambda item: item[1][0]) if text]
-    today_line = ''.join(today_words)
-    today = (re.fullmatch(r'[^\d]*可赠送[:;·.]?(0|[1-9][0-9]*)[次件]?[。.!|丨·,、]*', today_line)
-             if today_line.count('可赠送') == 1 and not _has_foreign_num(today_line)
-             and sum(bool(re.search(r'[0-9]', word)) for word in today_words) == 1 else None)
+    # 各框之间留空格。旁边的图标或短句不影响；右边另一框还有数字时，可能是一个数读成了两半，不认
+    line = ' '.join(text for text, _ in sorted(read(frame, task, TODAY_AREA), key=lambda item: item[1][0]))
+    today = re.fullmatch(r'.*可 ?赠 ?送 ?[:;·.]? ?(0|[1-9][0-9]*)[次件]?[。.!|丨·,、]*(?: \D*)?', line)
+    if today is None or line.replace(' ', '').count('可赠送') != 1:
+        return None
     # 如「1/3 (+1)」：还能收 1 件，今天多给了 1 次。不扣掉多给的，送到 3 件看上去只少了 2 件
-    left_boxes = sorted(read(frame, task, LEFT_AREA, scale=2), key=lambda item: item[1][0])
-    line = ''.join(text for text, _ in left_boxes)
-    row = (re.fullmatch(r'[^\d(+/]*([0-9])/([0-9])(?:[^\d(+/]*\(\+([0-9])\))?', line)
-           if not _has_foreign_num(line) else None)
-    if today is None or row is None or int(row[2]) != DAILY_LIMIT:
+    line = ''.join(text for text, _ in sorted(read(frame, task, LEFT_AREA, scale=2), key=lambda item: item[1][0]))
+    # 上限固定是 3，括号读全时，中间的图标读成什么都不影响，如「3/30(+0)」。前面有负号不认
+    row = re.fullmatch(r'[^\d(+/\-−–—]*([0-9])/([0-9])(?:[^(+/]*\(\+([0-9])\))?', line)
+    if row is None or int(row[2]) != DAILY_LIMIT or _has_foreign_num(line[:row.start(1)]):
         return None
     left = int(row[1]) - int(row[3] or 0)
     return GiftPage(left, int(today[1]), cards(frame)) if left <= DAILY_LIMIT else None
